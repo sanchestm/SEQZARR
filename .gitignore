@@ -1,0 +1,10 @@
+target/
+dist/
+*.so
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.zarr/
+*.bam
+*.bai
