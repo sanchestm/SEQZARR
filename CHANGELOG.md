@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.0
+
+- Smaller stores. On real human genomes the default store shrinks by 10 to 12%, and by 41 to 45% when samples have several read
+  groups. Lossless stores shrink by 3% and 17 to 19%. Convert again to gain this; stores of all older versions still open.
+- Run, lane and read group are stored as one number per fragment, and as nothing for a sample with a single combination.
+- Tag values that repeat are stored once, and XA tags are split into contig, position, CIGAR and NM.
+- Pairs marked as duplicates are stored like other pairs.
+- `drop_duplicates=True` (`--drop-duplicates`) leaves out reads marked as duplicates.
+- `load_models` also accepts links and packed stores, and reports a wrong path. Up to 100 quality models are kept in memory.
+- Fixed: the FASTQ index held a few seeds that spanned two contigs. Placement did not change in tests.
+- Store version 0.3. SeqZarr 0.5.1 refuses these stores with a message; versions up to 0.5.0 do not check and fail in other ways.
+- The content ID changes for samples in which several read groups occur, and is the same as before for all others.
+- Queries for a few kilobases take 1 to 2 ms longer at low coverage and about 10 ms longer at 36x. Whole samples export as fast as before.
+
 ## 0.5.1
 
 - FASTQ import no longer holds the reads in memory, so many samples can be imported at once. Sorted reads wait in a temporary

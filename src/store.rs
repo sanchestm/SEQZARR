@@ -1,11 +1,13 @@
 //! Cohort store: many coordinate-sorted BAMs -> one Zarr v3 store, and back.
-use crate::{bam::*, genome::*, zarr::*};
+use crate::{bam::*, genome::*, texts::*, zarr::*};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::{collections::HashMap, path::Path};
 
 pub const RC: usize = 4096;
 pub const EC: usize = 16384;
+/// Rows per chunk of the small columns. Four chunks of `reads/qual`, so that both still end at the same reads.
+pub const WC: usize = 4 * RC;
 pub(crate) const CODE: [u8; 16] = [4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4]; // BAM nibble -> ACGTN = 0..4
 pub(crate) const NIB: [u8; 5] = [1, 2, 4, 8, 15];
 pub(crate) const CH: &[u8; 5] = b"ACGTN";
@@ -326,9 +328,25 @@ pub fn epoch(s: &str) -> Option<i64> {
     }
     Some(t)
 }
+/// The flag bit of reads marked as duplicates.
+pub(crate) const DUP: u16 = 0x400;
+/// Two reads that face each other as expected, both or neither of them marked as a duplicate.
+fn ordinary(lead: u16, other: u16) -> bool {
+    matches!((lead & !DUP, other & !DUP), (99, 147) | (163, 83)) && (lead ^ other) & DUP == 0
+}
+/// What the flags of an ordinary pair say beyond that: bit 0, read 2 comes first; bit 1, marked as duplicate.
+fn lead_code(lead: u16) -> u8 {
+    (lead & !DUP == 163) as u8 | ((lead & DUP != 0) as u8) << 1
+}
+fn pair_flags(code: u8) -> (u16, u16) {
+    let (a, b) = if code & 1 == 0 { (99, 147) } else { (163, 83) };
+    let d = if code & 2 != 0 { DUP } else { 0 };
+    (a | d, b | d)
+}
 /// Flags and mate links of ordinary pairs, predicted from positions. In one cell, a leading read is coded 0 (flag 99) or
-/// 1 (flag 163); the read that completes a pair is coded 2 + k, where k ranks the still-open leading reads by how close
-/// the resulting distance is to the cohort's usual one. k is almost always 0. 255 = anything else, stored in full.
+/// 1 (flag 163), plus 128 when the pair is marked as a duplicate; the read that completes a pair is coded 2 + k, where k
+/// ranks the still-open leading reads by how close the resulting distance is to the cohort's usual one. k is almost always
+/// 0. 255 = anything else, stored in full.
 pub(crate) const REACH: i64 = 2000;
 pub(crate) const OPEN: usize = 64;
 pub(crate) fn pair_codes(pos: &[i32], flag: &[u16], mate: &[u32], dist: i64) -> Vec<u8> {
@@ -349,12 +367,8 @@ pub(crate) fn pair_codes(pos: &[i32], flag: &[u16], mate: &[u32], dist: i64) -> 
             if open.len() >= OPEN {
                 open.retain(|&x| p - pos[x] as i64 <= REACH)
             }
-            if j < n
-                && matches!((flag[k], flag[j]), (99, 147) | (163, 83))
-                && pos[j] as i64 - p <= REACH
-                && open.len() < OPEN
-            {
-                c[k] = (flag[k] == 163) as u8;
+            if j < n && ordinary(flag[k], flag[j]) && pos[j] as i64 - p <= REACH && open.len() < OPEN {
+                c[k] = lead_code(flag[k]) & 1 | (flag[k] & DUP != 0) as u8 * 128;
                 from[j] = k as u32;
                 open.push(k)
             }
@@ -380,8 +394,8 @@ fn unpair(
                 flag.push(f);
                 mate.push(m)
             }
-            c @ (0 | 1) => {
-                flag.push(if c == 0 { 99 } else { 163 });
+            c @ (0 | 1 | 128 | 129) => {
+                flag.push(pair_flags(c & 1 | c >> 7 << 1).0);
                 mate.push(0);
                 open.push(k)
             }
@@ -396,7 +410,7 @@ fn unpair(
                     v[c as usize - 2]
                 };
                 open.retain(|&x| x != t && p - pos[x] as i64 <= REACH);
-                flag.push(if flag[base + t] == 99 { 147 } else { 83 });
+                flag.push(pair_flags(lead_code(flag[base + t])).1);
                 mate.push(0);
                 mate[base + t] = (k - t) as u32
             }
@@ -432,6 +446,26 @@ fn order(start: &[i32], insert: &[u16], pos: &[i32]) -> Vec<u64> {
     v
 }
 impl Place {
+    /// Bytes per value of the columns below.
+    pub const WIDTHS: [usize; 8] = [4, 2, 1, 4, 2, 4, 4, 2];
+    /// As bytes, in the order of the arrays: fragments/start, insert, second_first; singles/pos, flag, mate_fwd; order/row, shift.
+    pub fn columns(&self) -> [Vec<u8>; 8] {
+        macro_rules! le {
+            ($v:expr) => {
+                $v.iter().flat_map(|x| x.to_le_bytes()).collect()
+            };
+        }
+        [
+            le!(self.start),
+            le!(self.insert),
+            self.second.clone(),
+            le!(self.pos),
+            le!(self.flag),
+            le!(self.mate),
+            le!(self.row),
+            le!(self.shift),
+        ]
+    }
     /// Every read listed in full, in its own order. Larger, but nothing can be too far out of order.
     pub fn listed(pos: Vec<i32>, flag: Vec<u16>, mate: Vec<u32>) -> Place {
         Place { pos, flag, mate, ..Default::default() }
@@ -449,7 +483,7 @@ impl Place {
             let j = k + mate[k] as usize;
             if mate[k] > 0
                 && j < n
-                && matches!((flag[k], flag[j]), (99, 147) | (163, 83))
+                && ordinary(flag[k], flag[j])
                 && (0..=65535).contains(&(pos[j] as i64 - pos[k] as i64))
             {
                 id[k] = o.start.len() as u64;
@@ -457,7 +491,7 @@ impl Place {
                 done[j] = true;
                 o.start.push(pos[k]);
                 o.insert.push((pos[j] - pos[k]) as u16);
-                o.second.push((flag[k] == 163) as u8)
+                o.second.push(lead_code(flag[k]))
             } else {
                 id[k] = 2 << 30 | o.pos.len() as u64;
                 o.pos.push(pos[k]);
@@ -508,11 +542,11 @@ fn unplace(p: &Place, f: [std::ops::Range<usize>; 3]) -> (Vec<i32>, Vec<u16>, Ve
         let i = (x & 0x3fff_ffff) as usize;
         match x >> 30 & 3 {
             0 => {
-                flag.push(if sec[i] == 0 { 99 } else { 163 });
+                flag.push(pair_flags(sec[i]).0);
                 lead[i] = k as u32
             }
             1 => {
-                flag.push(if sec[i] == 0 { 147 } else { 83 });
+                flag.push(pair_flags(sec[i]).1);
                 mate[lead[i] as usize] = k as u32 - lead[i]
             }
             _ => {
@@ -607,7 +641,8 @@ pub struct Cohort {
     pub window: usize,
     pub ptr: std::sync::Arc<Ptr>,
     cig: Vec<Vec<u32>>,
-    sets: Vec<Vec<u8>>,
+    pub(crate) sets: Vec<Vec<u8>>,
+    sources: std::sync::Arc<std::sync::OnceLock<SourceTable>>,
     pre: Vec<String>,
     pub win0: Vec<usize>,
     pub samples: Vec<String>,
@@ -708,6 +743,7 @@ impl Cohort {
             only: (z.has("selection/windows"))
                 .then(|| z.u32s("selection/windows", 0, z.rows("selection/windows")).into_iter().collect()),
             sets: strs(&a["tag_sets"]).into_iter().map(|s| s.into_bytes()).collect(),
+            sources: Default::default(),
             pre: strs(&a["name_prefixes"]),
             samples: strs(&a["samples"]),
             win0,
@@ -821,15 +857,12 @@ impl Cohort {
     fn sparse(&self, name: &str, tag: &str, skip: u8, a: usize, b: usize) -> Vec<Option<u32>> {
         let z = &self.z;
         let e = a / RC * RC;
-        let set = z.u16s("reads/tag_set", e, b);
-        let der = z.read("reads/derived", e, b);
-        let has: Vec<bool> = self.sets.iter().map(|s| s.chunks(3).any(|t| &t[..2] == tag.as_bytes())).collect();
-        let on = |i: usize| has[set[i] as usize] && der[i] & skip == 0;
+        let on = self.tagged(tag, skip, e, b);
         let k = a - e;
-        let v0 = z.u64s(&format!("{name}_at"), a / RC, a / RC + 1)[0] as usize + (0..k).filter(|&i| on(i)).count();
-        let n = (k..b - e).filter(|&i| on(i)).count();
+        let v0 = z.u64s(&format!("{name}_at"), a / RC, a / RC + 1)[0] as usize + on[..k].iter().filter(|&&x| x).count();
+        let n = on[k..].iter().filter(|&&x| x).count();
         let mut v = z.u32s(name, v0, v0 + n).into_iter();
-        (k..b - e).map(|i| if on(i) { v.next() } else { None }).collect()
+        on[k..].iter().map(|&x| if x { v.next() } else { None }).collect()
     }
     fn lits(&self, cid: u32, len: u16, placed: bool) -> usize {
         let c = &self.cig[cid as usize];
@@ -1253,17 +1286,22 @@ impl Cohort {
         let (mc, mp, ml) =
             (z.i32s("mate/contig", m0, m0 + nm), z.i32s("mate/pos", m0, m0 + nm), z.i32s("mate/tlen", m0, m0 + nm));
         let nmz = z.has("templates/name_len");
-        let gx = |p: &str| z.read(p, t0, t0 + nt);
-        let (run, lane, tile, tx, ty) = if nmz {
+        // run, lane and read group of each fragment
+        let from = z.has("headers/sources").then(|| self.sources.get_or_init(|| source_table(z)));
+        let source = if z.has("templates/source") { z.u16s("templates/source", t0, t0 + nt) } else { vec![0; nt] };
+        let (run, lane) = if from.is_some() {
+            (vec![], vec![])
+        } else {
+            (z.u16s("templates/run_id", t0, t0 + nt), z.read("templates/lane", t0, t0 + nt))
+        };
+        let (tile, tx, ty) = if nmz {
             (
-                z.u16s("templates/run_id", t0, t0 + nt),
-                gx("templates/lane"),
                 z.u16s("templates/tile", t0, t0 + nt),
                 z.u32s("templates/x", t0, t0 + nt),
                 z.u32s("templates/y", t0, t0 + nt),
             )
         } else {
-            (z.u16s("templates/run_id", t0, t0 + nt), gx("templates/lane"), vec![], vec![], vec![])
+            (vec![], vec![], vec![])
         };
         let (nl, nb) = if z.has("templates/name_bytes") {
             let tc = z.u64s("index/template_ptr", e / RC, e / RC + 1)[0] as usize;
@@ -1280,8 +1318,14 @@ impl Cohort {
         let mfr = if nmz || nm == 0 { vec![] } else { z.u64s("mate/fragment", m0, m0 + nm) };
         let mut mfi = 0;
         let mut names: Vec<Vec<u8>> = vec![];
+        let mut groups: Vec<Option<&[u8]>> = Vec::with_capacity(n);
         let mut ti = 0;
+        let mut cell = self.ptr.cell(a);
         for i in 0..n {
+            while self.ptr.at(cell + 1) <= a + i {
+                cell += 1
+            }
+            let sample = cell % self.ns;
             let bk = back[k + i] as usize;
             let fr = if !nmz && der[k + i] & D_MATE == 0 {
                 mfi += 1;
@@ -1289,24 +1333,31 @@ impl Cohort {
             } else {
                 None
             };
+            let of = if bk > 0 { None } else { Some(from.map(|f| &f[sample][source[ti] as usize])) };
+            groups.push(match of {
+                None => groups[i - bk],
+                Some(Some(x)) => x.2.as_deref(),
+                Some(None) => Some(&self.rgs[sample]),
+            });
             names.push(if bk > 0 {
                 names[i - bk].clone()
             } else {
                 let t = ti;
                 ti += 1;
+                let (run, lane) = of.unwrap().map_or_else(|| (run[t], lane[t]), |x| (x.0, x.1));
                 if !nmz {
                     let id = fr.unwrap_or(t0 + t);
-                    if run[t] == u16::MAX {
+                    if run == u16::MAX {
                         format!("{id}").into_bytes()
                     } else {
-                        format!("{}:{}:{}", self.pre[run[t] as usize], lane[t], id).into_bytes()
+                        format!("{}:{}:{}", self.pre[run as usize], lane, id).into_bytes()
                     }
-                } else if run[t] == u16::MAX {
+                } else if run == u16::MAX {
                     let n = nl[t] as usize;
                     nbi += n;
                     nb[nbi - n..nbi].to_vec()
                 } else {
-                    format!("{}:{}:{}:{}:{}", self.pre[run[t] as usize], lane[t], tile[t], tx[t], ty[t]).into_bytes()
+                    format!("{}:{}:{}:{}:{}", self.pre[run as usize], lane, tile[t], tx[t], ty[t]).into_bytes()
                 }
             })
         }
@@ -1329,20 +1380,12 @@ impl Cohort {
                                 .collect()
                         }
                     });
-                } else if z.has(&format!("{p}_bytes")) {
+                } else if ["_bytes", "_at"].iter().any(|x| z.has(&format!("{p}{x}")))
+                    || z.has(&format!("dict/tag_{nm}"))
+                {
                     rc.entry(nm.clone()).or_insert_with(|| {
-                        let ln: Vec<u32> = if z.has(&format!("{p}_len")) {
-                            z.u32s(&format!("{p}_len"), e, b)
-                        } else {
-                            self.sparse(&format!("{p}_lens"), &nm, bit, e, b)
-                                .into_iter()
-                                .map(|x| x.unwrap_or(0))
-                                .collect()
-                        };
-                        let s0 = z.u64s(&format!("{p}_ptr"), e / RC, e / RC + 1)[0] as usize
-                            + ln[..k].iter().map(|&x| x as usize).sum::<usize>();
-                        let s1 = s0 + ln[k..].iter().map(|&x| x as usize).sum::<usize>();
-                        (ln[k..].to_vec(), z.read(&format!("{p}_bytes"), s0, s1), 0)
+                        let (len, text) = self.texts(&nm, bit, a, b);
+                        (len, text, 0)
                     });
                 }
             }
@@ -1358,16 +1401,10 @@ impl Cohort {
             })
         }
         let cg_of = |i: usize| -> &Vec<u32> { ops.get(&i).unwrap_or(&self.cig[sp.cid[i] as usize]) };
-        let c0 = self.ptr.cell(a);
-        let mut rc0 = c0;
         let mut mi = 0;
         let mut fi = 0;
         let mut out = Vec::with_capacity(n);
         self.bases(&sp, a, |i, sq| {
-            while self.ptr.at(rc0 + 1) <= a + i {
-                rc0 += 1
-            }
-            let rg = &self.rgs[rc0 % self.ns];
             let d = der[k + i];
             let cg = cg_of(i);
             let j = if mf[k + i] > 0 {
@@ -1423,7 +1460,7 @@ impl Cohort {
                         tg.extend(cigar_str(cg_of(j.unwrap())));
                         tg.push(0)
                     }
-                    "RG" if d & D_RG != 0 => tg.extend(rg),
+                    "RG" if d & D_RG != 0 => tg.extend(groups[i].unwrap()),
                     "AS" if d & D_AS != 0 => int(score(&*self.rf, tid, sp.pos[i], cg, sq)),
                     "MQ" if d & D_MQ != 0 => int(mapq[j.unwrap()] as i64),
                     _ => {

@@ -1,8 +1,8 @@
 """zarr-python codecs backed by the Rust core, so xr.open_zarr() reads the archive profile directly."""
 from __future__ import annotations
-import asyncio, json
+import asyncio, os, threading
+from collections import OrderedDict
 from dataclasses import dataclass
-from pathlib import Path
 import numpy as np
 from zarr.abc.codec import ArrayBytesCodec
 from zarr.registry import register_codec
@@ -37,24 +37,31 @@ class PackFast(Pack):
     _name = "seqzarr.packfast"; _enc = staticmethod(_core.packfast_enc); _dec = staticmethod(_core.packfast_dec)
 
 
-_MODELS = {}  # quality models by id, so several stores can be open at once
+_MODELS, _KEEP, _lock = OrderedDict(), 100, threading.Lock()  # quality models by id, the last ones used
 
 
-def load_models(store_path):
-    """Load a store's shared quality model. Plain zarr or xarray needs this once per fast or archive store."""
-    import zarr
-    for name, new in (("qual_prior", _core.Prior), ("qual_fast", _core.Tables)):
-        f = Path(store_path) / "models" / name
-        if (f / "zarr.json").exists():
-            at = json.loads((f / "zarr.json").read_text())["attributes"]
-            if at["id"] not in _MODELS:
-                _MODELS[at["id"]] = new(zarr.open_array(str(f), mode="r")[:].tobytes(), bytes(at["alphabet"]))
+def load_models(store, storage_options=None):
+    """Load a store's shared quality model. Plain zarr or xarray needs this once per fast or archive store.
+
+    store: a folder, a packed store or a link; storage_options as in seqzarr.open(). The last 100 models are kept.
+    """
+    from .view import _options
+    path = os.fspath(store)
+    for name, key, alphabet, data in _core.models(path, _options(path, storage_options, None, 16)):
+        model = (_core.Prior if name == "models/qual_prior" else _core.Tables)(data, alphabet)
+        with _lock:
+            _MODELS[key] = model
+            _MODELS.move_to_end(key)
+            while len(_MODELS) > _KEEP:
+                _MODELS.popitem(last=False)
 
 
 def _model(key):
-    if key not in _MODELS:
-        raise RuntimeError("quality model not loaded: call seqzarr.load_models(STORE) first, or use seqzarr.open(STORE)")
-    return _MODELS[key]
+    with _lock:
+        if key not in _MODELS:
+            raise RuntimeError("quality model not loaded: call seqzarr.load_models(STORE) first, or use seqzarr.open(STORE)")
+        _MODELS.move_to_end(key)
+        return _MODELS[key]
 
 
 @dataclass(frozen=True)

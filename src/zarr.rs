@@ -458,7 +458,7 @@ pub struct Reader {
 }
 /// Version of the store layout that is written, see docs/FORMAT.md. It must change with anything that older readers would
 /// misread, because they refuse stores of a later version.
-pub const VERSION: &str = "0.2";
+pub const VERSION: &str = "0.3";
 fn readable(v: &str) -> bool {
     let n = |v: &str| -> Option<(u32, u32)> {
         let (a, b) = v.split_once('.')?;

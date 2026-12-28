@@ -33,6 +33,28 @@ fn guard<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> PyResult<T> {
 fn run(py: Python<'_>, args: Vec<String>) -> PyResult<i32> {
     guard(py, || crate::cli::run(&args))
 }
+/// The shared quality models of a store as (array name, id, alphabet, bytes). Opens links and packed stores too.
+#[pyfunction]
+#[pyo3(signature = (path, options=None))]
+#[allow(clippy::type_complexity)]
+fn models<'p>(
+    py: Python<'p>,
+    path: PathBuf,
+    options: Option<HashMap<String, String>>,
+) -> PyResult<Vec<(String, String, Vec<u8>, Bound<'p, PyBytes>)>> {
+    let a = access(options);
+    let found = guard(py, || {
+        let z = Reader::open_with(&path, &a, None);
+        let one = |n: &str| {
+            let at = &z.arr(n)["attributes"];
+            let id = at["id"].as_str().expect("model without an id").to_string();
+            let alphabet = at["alphabet"].as_array().expect("model without an alphabet");
+            (n.to_string(), id, alphabet.iter().map(|x| x.as_u64().unwrap() as u8).collect::<Vec<u8>>(), z.all(n))
+        };
+        ["models/qual_prior", "models/qual_fast"].into_iter().filter(|n| z.has(n)).map(one).collect::<Vec<_>>()
+    })?;
+    Ok(found.into_iter().map(|(n, id, a, b)| (n, id, a, PyBytes::new(py, &b))).collect())
+}
 #[pyfunction]
 fn pack_enc<'p>(py: Python<'p>, d: &[u8], w: usize) -> Bound<'p, PyBytes> {
     let o = py.detach(|| pack_encode(d, w));
@@ -327,6 +349,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pack_dec, m)?)?;
     m.add_function(wrap_pyfunction!(qual_enc, m)?)?;
     m.add_function(wrap_pyfunction!(qual_dec, m)?)?;
+    m.add_function(wrap_pyfunction!(models, m)?)?;
     m.add_function(wrap_pyfunction!(packfast_enc, m)?)?;
     m.add_function(wrap_pyfunction!(packfast_dec, m)?)?;
     m.add_class::<Tables>()?;

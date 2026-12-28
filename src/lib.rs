@@ -18,4 +18,5 @@ pub mod rc;
 pub mod remote;
 pub mod selection;
 pub mod store;
+mod texts;
 pub mod zarr;

@@ -21,7 +21,7 @@ def main():
         sys.exit(f"error: {e}")
 
 
-def _options(mode, profile, qual, correct, undo_log, keep_tags, embed_reference, window, read_length):
+def _options(mode, profile, qual, correct, undo_log, keep_tags, embed_reference, window, read_length, drop_duplicates=False):
     if mode not in ("default", "lossless", "exact"):
         raise ValueError("mode must be 'default', 'lossless' or 'exact'")
     if profile not in ("fast", "archive", "open"):
@@ -36,21 +36,24 @@ def _options(mode, profile, qual, correct, undo_log, keep_tags, embed_reference,
     o += [] if embed_reference else ["--ref-external"]
     o += [f"--window={window}"] if window else []
     o += [f"--read-length={read_length}"] if read_length else []
+    o += ["--drop-duplicates"] if drop_duplicates else []
     return o
 
 
 def convert(store, reference, bams, *, mode="default", profile="fast", qual=None, correct=None, undo_log=True,
-            keep_tags=False, embed_reference=True, window=None, read_length=None):
+            keep_tags=False, embed_reference=True, window=None, read_length=None, drop_duplicates=False):
     """Convert coordinate-sorted BAMs, one per sample, into one store.
 
     mode: "default" is lossy (qualities only where they can matter, likely errors corrected, XA/XS and names dropped);
           "lossless" keeps everything but the names; "exact" keeps byte-exact BAM records.
     profile: "fast", "archive" (smallest, slow to read) or "open" (stock Zarr codecs only).
     qual: "exact", "auto", "auto,below:20", "bins:10,20,30" or "sites:FILE". correct: True, False or a probability.
+    drop_duplicates: leave out reads marked as duplicates (flag 0x400), for good. Not for ddGBS or amplicons, where many
+          reads share a position without being copies.
     """
     bams = [bams] if isinstance(bams, (str, os.PathLike)) else list(bams)
     _run("convert", store, reference, *bams,
-         *_options(mode, profile, qual, correct, undo_log, keep_tags, embed_reference, window, read_length))
+         *_options(mode, profile, qual, correct, undo_log, keep_tags, embed_reference, window, read_length, drop_duplicates))
 
 
 def ingest(store, reference, fastqs, *, mode="default", profile="fast", qual=None, correct=None, undo_log=True,

@@ -25,24 +25,34 @@ fn tag(h: u64) -> u64 {
 fn bucket(h: u64) -> usize {
     (h >> (64 - TB)) as usize
 }
-/// The syncmers of a whole genome in order, as (bucket, entry). Pieces overlap by K - 1 bases, so each k-mer is seen
-/// once, and only a few pieces are in memory at a time.
-fn genome_syncmers(s: &[u8], mut f: impl FnMut(usize, u64)) {
-    let starts: Vec<usize> = (0..s.len()).step_by(PIECE).collect();
-    for group in starts.chunks(8 * rayon::current_num_threads()) {
-        let found: Vec<Vec<(u32, u64)>> = group
+/// The syncmers of a whole genome in order, as (bucket, entry). None spans two contigs; `starts` holds where each contig
+/// starts, and the end of the genome. Pieces of a contig overlap by K - 1 bases, so each k-mer is seen once, and only a few
+/// pieces are in memory at a time.
+fn genome_syncmers(s: &[u8], starts: &[usize], mut f: impl FnMut(usize, u64)) {
+    let pieces: Vec<(usize, usize)> = starts
+        .windows(2)
+        .flat_map(|c| (c[0]..c[1]).step_by(PIECE).map(|a| (a, (a + PIECE + K - 1).min(c[1]))))
+        .collect();
+    // many small contigs share one task
+    let mut from = 0;
+    while from < pieces.len() {
+        let (mut to, mut bases) = (from, 0);
+        while to < pieces.len() && bases < PIECE * 8 * rayon::current_num_threads() {
+            bases += pieces[to].1 - pieces[to].0;
+            to += 1
+        }
+        let found: Vec<Vec<(u32, u64)>> = pieces[from..to]
             .par_iter()
-            .map(|&a| {
-                let mut v = Vec::with_capacity(PIECE / 4);
-                syncmers(&s[a..(a + PIECE + K - 1).min(s.len())], |p, h, fw| {
-                    v.push((bucket(h) as u32, entry(h, a + p, fw)))
-                });
+            .map(|&(a, b)| {
+                let mut v = Vec::with_capacity((b - a) / 4);
+                syncmers(&s[a..b], |p, h, fw| v.push((bucket(h) as u32, entry(h, a + p, fw))));
                 v
             })
             .collect();
         for (b, e) in found.into_iter().flatten() {
             f(b as usize, e)
         }
+        from = to
     }
 }
 #[inline(always)]
@@ -146,13 +156,13 @@ impl Index {
         assert!(rf.seq.len() <= MAX, "FASTQ import covers genomes up to 4.29 Gb, this one has {} bases", rf.seq.len());
         // Count, then write each entry straight into its bucket: the genome is read twice, but there is no second copy.
         let mut off = vec![0u32; (1 << TB) + 1];
-        genome_syncmers(&rf.seq, |b, _| off[b + 1] += 1);
+        genome_syncmers(&rf.seq, &rf.start, |b, _| off[b + 1] += 1);
         for i in 0..1 << TB {
             off[i + 1] += off[i]
         }
         let mut ent = vec![0u64; off[1 << TB] as usize];
         // off[b] moves from the start of bucket b to its end, which is the start of the next one
-        genome_syncmers(&rf.seq, |b, e| {
+        genome_syncmers(&rf.seq, &rf.start, |b, e| {
             ent[off[b] as usize] = e;
             off[b] += 1
         });
@@ -453,9 +463,20 @@ mod tests {
         for len in [0, 1, K - 1, K, PIECE, PIECE + 1, PIECE + K, s.len()] {
             let (mut whole, mut pieces) = (vec![], vec![]);
             syncmers(&s[..len], |p, h, fw| whole.push((bucket(h), entry(h, p, fw))));
-            genome_syncmers(&s[..len], |b, e| pieces.push((b, e)));
+            genome_syncmers(&s[..len], &[0, len], |b, e| pieces.push((b, e)));
             assert_eq!(whole, pieces, "{len} bases");
         }
+    }
+    #[test]
+    fn no_syncmer_spans_two_contigs() {
+        let s = bases(3 * PIECE, 4);
+        let starts = [0, 5, 5, 40, 1000, PIECE + 1000, 2 * PIECE + 7, s.len()];
+        let (mut whole, mut pieces) = (vec![], vec![]);
+        for c in starts.windows(2) {
+            syncmers(&s[c[0]..c[1]], |p, h, fw| whole.push((bucket(h), entry(h, c[0] + p, fw))))
+        }
+        genome_syncmers(&s, &starts, |b, e| pieces.push((b, e)));
+        assert_eq!(whole, pieces);
     }
     #[test]
     fn every_syncmer_can_be_looked_up() {

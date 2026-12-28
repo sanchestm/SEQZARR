@@ -151,6 +151,8 @@ def test_private_bucket(stores, cohort, bucket, tmp_path):
 
 def test_credentials_are_asked_for_again(stores, monkeypatch):
     """Temporary keys change during a session, so they are never fixed when a store is opened."""
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION"):
+        monkeypatch.delenv(name, raising=False)  # keys of the person running the tests would be used first
     web = Server(stores.parent)
     for key in ("FIRST", "SECOND"):
         login = SimpleNamespace(access_key=key, secret_key="x", token="session")

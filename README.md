@@ -169,13 +169,20 @@ Pass BAMs in the order you will select them, such as by family or batch, because
 also removes a real mutation that is seen in one read only. With fewer than about 10 reads pooled at each position, the default
 keeps all qualities and corrects nothing, and says so.
 
+Reads marked as duplicates by samtools or Picard are kept, mark included. `drop_duplicates=True` (`--drop-duplicates`) leaves them
+out for good, which made stores of 36× human genomes with 8-11% duplicates 11-14% smaller. **Do not use it for ddGBS, other
+restriction-enzyme libraries or amplicons:** many of their reads share both ends without being copies, and get marked anyway.
+
+A sample may be merged from several runs, lanes and read groups. Each combination is stored once per sample and each fragment holds
+only its number, or nothing when the sample has a single one.
+
 Corrected reads are marked: `ds.corrected`, `ds.n_corrected`, and the tag `ec:i:N` in exported BAMs. `ds.seq_original` and
 `export(..., original=True)` undo the correction. MD, NM, `=`/`X` CIGARs and the MC tag follow the corrected bases. MAPQ, clipping,
 the edit distance inside SA tags and aligner-specific scores are left as the aligner wrote them.
 
 ## Measured
 
-64 simulated rats, 0.5× over 10 Mb, real NovaSeq qualities, genome not counted. Times are for one core.
+64 simulated rats, 0.5× over 10 Mb, real NovaSeq qualities, genome not counted. Times are for one core. Measured with version 0.5.
 
 | | MB | Convert from BAM (s) | Read 1 Mb of all 64 samples (ms) |
 | --- | --- | --- | --- |
@@ -186,6 +193,18 @@ the edit distance inside SA tags and aligner-specific scores are left as the ali
 | `default` | 7.8 | 13.7 | 73 |
 
 BAM is still faster for one whole sample and for regions of a few kilobases.
+
+Real human genomes, 3 Mb of chromosome 20, with marked duplicates and XA tags, sizes in MB. Several read groups means that the
+lanes of a sample were merged:
+
+| | 0.5 `default` | 0.6 `default` | 0.5 `lossless` | 0.6 `lossless` |
+| --- | --- | --- | --- | --- |
+| 6 samples at 36×, several read groups | 21.6 | 11.9 | 49.9 | 40.4 |
+| 6 samples at 36×, one read group | 13.5 | 11.9 | 41.9 | 40.4 |
+| 240 samples at 0.9×, several read groups | 22.3 | 13.2 | 53.1 | 44.2 |
+| 240 samples at 0.9×, one read group | 14.7 | 13.2 | 45.6 | 44.1 |
+
+Stores written by older versions keep their size until they are converted again.
 
 ## Performance
 
@@ -207,7 +226,8 @@ BAM is still faster for one whole sample and for regions of a few kilobases.
 - Links were tested against local servers, one of them imitating S3 with private buckets and signed links, not yet with a store in
   a real S3 bucket.
 - `ingest` (FASTQ without an aligner) allows one gap per read, no clipping or split reads, and genomes under 4.29 Gb.
-- Opening a fast or archive store with plain `xr.open_zarr` needs `seqzarr.load_models(STORE)` first, and shows only stored columns. Use `xr.open_dataset`.
+- Opening a fast or archive store with plain `xr.open_zarr` needs `seqzarr.load_models(STORE)` first (a folder,
+  packed store or link), and shows only stored columns. Use `xr.open_dataset`.
 
 ## Development
 

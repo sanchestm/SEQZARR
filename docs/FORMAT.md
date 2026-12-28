@@ -1,7 +1,9 @@
-# Store layout, version 0.2
+# Store layout, version 0.3
 
 A store is a Zarr v3 group. Rows of `reads/` are sorted by genome window, then sample, then position.
 All arrays use regular chunks inside `sharding_indexed` shards, and the root `zarr.json` holds consolidated metadata.
+Columns with one small value per read or fragment have 16,384 values per chunk, the quality table 4,096 reads.
+Empty arrays are absent.
 
 | Path | Shape | Content |
 | --- | --- | --- |
@@ -10,9 +12,11 @@ All arrays use regular chunks inside `sharding_indexed` shards, and the root `za
 | `index/site_ptr`, `index/patch_ptr` | genome block + 1 | First site and first patch in every 262,144 bases |
 | `index/*_ptr` (others) | read chunk + 1 | Where each run of 4,096 reads starts in the ragged arrays |
 | `headers/text`, `ptr`, `read_groups` | | BAM headers one after another, where each starts, and read groups as JSON |
+| `headers/sources` | | JSON, per sample: a list of [run number or 65535, lane, read group or null] |
 | `reads/mapq`, `cigar_id`, `tag_set`, `derived` | read | One value per read; `derived` marks fields that are recomputed |
 | `reads/qual` | read × cycle | Qualities in sequencing order; 255 = past the end |
-| `fragments/start`, `insert`, `second_first` | fragment | Pairs with flags 99/147 or 163/83, once per fragment |
+| `fragments/start`, `insert`, `second_first` | fragment | Pairs with flags 99/147 or 163/83, once per fragment. `second_first`: bit 0 = read 2 is on the left, bit 1 = both reads are marked as duplicates |
+| `reads/pos`, `pair_code` | read | Used instead of `fragments/` when smaller: 0 or 1 opens a pair (1 = read 2 first), +128 when both are marked as duplicates |
 | `singles/*`, `order/*` | exception | Reads outside such pairs, and unusual order at one position |
 | `consensus/position`, `base` | patch | Where the cohort's common base differs from the genome |
 | `consensus/variable_position`, `second_base` | site | Where the cohort varies |
@@ -21,8 +25,9 @@ All arrays use regular chunks inside `sharding_indexed` shards, and the root `za
 | `lit/base` | base | Soft clips, insertions and reads without a position |
 | `corrections/count` | read | Bases changed by error correction |
 | `corrections/off`, `base`, `qual` | correction | Undo log |
-| `tags/*` | ragged | One column per BAM tag, only where it cannot be recomputed |
-| `templates/*` | fragment | Run and lane; tile and x/y only when names are kept |
+| `templates/source` | fragment | Number in the sample's list in `headers/sources`: run, lane and read group in one. 0 is the commonest; absent when all are 0 |
+| `templates/*` (others) | fragment | Tile and x/y, only when names are kept; run and lane in the open profile |
+| `tags/*` | ragged | One column per BAM tag, only where it cannot be recomputed; text tags as described below |
 | `mate/*` | exception | Mates that cannot be derived |
 | `dict/cigar_*` | | Each distinct CIGAR once |
 | `reference/base` | genome | Optional embedded genome, 0–4 = A C G T N |
@@ -32,6 +37,25 @@ The open profile uses only stock codecs (`bytes`, `zstd`, `crc32c`). It stores `
 `sub/*` directly instead of `fragments/`, `singles/`, `order/`, `branch/` and `extra/`. Stores without a cohort pass
 (lossless and exact) also use `sub/*`. The fast and archive profiles use the codecs `seqzarr.packfast`, `seqzarr.qualfast`,
 `seqzarr.pack` and `seqzarr.qual`, defined by `src/rans.rs` and `src/codec.rs`.
+
+## Text tags
+
+The fast and archive profiles store the tag `XX` in these parts, each present only when needed. The open profile has plain
+`tags/XX_len`, `XX_bytes` and `XX_ptr` instead.
+
+| Path | Content |
+| --- | --- |
+| `dict/tag_XX` | Repeated values once, each ended by a zero byte |
+| `tags/XX_id` | Number in the dictionary for each read with the tag, 65535 = kept as text. Absent when every value is number 0 |
+| `tags/XX_at` | Values before each run of 4,096 reads |
+| `tags/XX_lens`, `XX_bytes` | Length and bytes of the values kept as text; `XX_lens_at` and `XX_ptr` say where each run of 4,096 reads starts |
+| `tags/XA_n`, `XA_hit_at` | Places in each XA value, 0 = kept as text, and places before each run of 4,096 reads |
+| `tags/XA_contig`, `XA_pos`, `XA_cigar`, `XA_nm` | One value per place: contig × 2 + 1 on the reverse strand, 1-based position, number in `dict/XA_cigar`, NM |
+
+RG is stored here only for reads whose read group differs from that of their fragment. An XA value is split only when putting
+the parts together gives exactly the same text.
+
+## Content ID
 
 `content_id` is a BLAKE3 hash over the plain values, so it is the same in every profile. Each file also has its own hash.
 
@@ -54,7 +78,13 @@ and `selection/windows` the genome windows for which the index is present. `cont
 
 Readers refuse stores of a later version than they know. SeqZarr up to 0.5.0 does not check.
 
+`attributes.seqzarr.dropped_duplicates` counts the reads left out of each sample by `--drop-duplicates`; null when not asked for.
+
 With reduced qualities, `attributes.seqzarr.usual_quality` lists for each sample the value that stands for unremarkable
 qualities. Stores without it use 37.
 
-Stores of version 0.1 lack `read_ptr_coarse`, `site_ptr`, `patch_ptr`, `headers/` and `sizes`, and are still readable.
+Stores of versions 0.1 and 0.2 have `templates/run_id` and `lane` in every profile, an RG column when a sample has several read
+groups, all text tags as in the open profile, and marked duplicates among the exceptions. They are still
+readable. Their `content_id` differs from that of version 0.3 only when reads use another read group than the first one of the header.
+
+Stores of version 0.1 also lack `read_ptr_coarse`, `site_ptr`, `patch_ptr`, `headers/` and `sizes`, and are still readable.

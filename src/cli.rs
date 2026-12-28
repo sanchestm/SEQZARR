@@ -43,6 +43,7 @@ fn opts(a: &[String], fa: Option<&str>) -> Opts {
         policy: Quals::Exact,
         policy_text: "exact".into(),
         drop_tags: if full || has("--keep-tags") { vec![] } else { vec!["XA".into(), "XS".into()] },
+        drop_duplicates: has("--drop-duplicates"),
     };
     if a.iter().any(|x| x.starts_with("--drop-tags=")) {
         o.drop_tags = text("--drop-tags=").split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()
@@ -112,6 +113,7 @@ pub fn run(a: &[String]) -> i32 {
         "--qual=",
         "--correct=",
         "--drop-tags=",
+        "--drop-duplicates",
         "--sort-mb=",
         "--temp=",
         "--min-quality=",
@@ -141,6 +143,10 @@ pub fn run(a: &[String]) -> i32 {
     };
     if pos.len() < need {
         eprintln!("{} needs more arguments; run seqzarr without arguments for help", pos[0]);
+        return 2;
+    }
+    if has("--drop-duplicates") && (has("--exact") || pos.first().is_none_or(|x| *x != "convert")) {
+        eprintln!("--drop-duplicates is for convert, and leaves out reads that --exact promises to keep");
         return 2;
     }
     match pos.first().map(|s| s.as_str()) {
@@ -463,6 +469,7 @@ convert and ingest keep qualities where they can matter, correct sequencing erro
 use row numbers as read names. --lossless keeps everything but the names; --exact keeps those too. Also:
   --qual=exact | auto[,min:3][,below:20] | bins:10,20,30,35 | sites:FILE   --keep-tags | --drop-tags=XA,XS
   --no-correct | --correct=0.8 | --no-undo   --archive (smallest) | --open (stock Zarr codecs)
+  --drop-duplicates (convert; leaves out reads marked as duplicates, for good)
   --window=250000  --shard-mb=512  --read-length=N  --ref-external  --consensus
 ingest sorts reads on disk next to the store: --temp=DIR puts them elsewhere, --sort-mb=512 is the memory for sorting"
         ),

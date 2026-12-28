@@ -3,8 +3,9 @@ use crate::{
     bam::{self, *},
     codec::*,
     ingest::Runs,
-    rans::Fast,
+    rans::{pack_fast, Fast},
     store::*,
+    texts::*,
     zarr::*,
 };
 use rayon::prelude::*;
@@ -35,6 +36,8 @@ pub struct Opts {
     pub policy: Quals,
     pub policy_text: String,
     pub drop_tags: Vec<String>,
+    /// Leave out reads marked as duplicates.
+    pub drop_duplicates: bool,
 }
 
 enum From {
@@ -48,21 +51,30 @@ pub struct Source {
     pub header: String,
     refs: Vec<(String, u32)>,
     bases: f64,
+    /// Leave out reads marked as duplicates, and count them.
+    skip: bool,
+    skipped: u64,
 }
 impl Source {
     pub fn bam(p: &Path, batch: usize) -> Self {
         let mut s = Stream::open(p);
         s.batch = batch;
         let (header, refs, bases) = (std::mem::take(&mut s.header), std::mem::take(&mut s.refs), s.bytes as f64 / 0.67);
-        Source { s: From::Bam(s), q: VecDeque::new(), header, refs, bases }
+        Source { s: From::Bam(s), q: VecDeque::new(), header, refs, bases, skip: false, skipped: 0 }
     }
     pub fn runs(r: Runs, header: String, refs: Vec<(String, u32)>) -> Self {
-        Source { bases: r.bases, s: From::Fastq(r), q: VecDeque::new(), header, refs }
+        Source { bases: r.bases, s: From::Fastq(r), q: VecDeque::new(), header, refs, skip: false, skipped: 0 }
     }
     fn more(&mut self) -> bool {
-        let r = match &mut self.s {
-            From::Bam(s) => s.record(),
-            From::Fastq(s) => s.record(),
+        let r = loop {
+            let r = match &mut self.s {
+                From::Bam(s) => s.record(),
+                From::Fastq(s) => s.record(),
+            };
+            match &r {
+                Some(r) if self.skip && u16at(r, 14) & 0x400 != 0 => self.skipped += 1,
+                _ => break r,
+            }
         };
         match r {
             Some(r) => {
@@ -109,6 +121,44 @@ fn usual_quality(src: &[Source]) -> (Vec<u8>, u8) {
     let n: Vec<[u64; 94]> = src.iter().map(count).collect();
     let all = top(&std::array::from_fn(|q| n.iter().map(|x| x[q]).sum())).unwrap_or(37);
     (n.iter().map(|x| top(x).unwrap_or(all)).collect(), all)
+}
+
+/// Which layout of positions and flags takes less space, tried on the first reads: one entry per fragment, or one per read.
+/// Fragments win unless many of them share both ends, as with restriction enzymes.
+fn fragments_are_smaller(src: &[Source], dist: i64) -> bool {
+    let (mut by_fragment, mut by_read): ([Vec<u8>; 8], [Vec<u8>; 4]) = Default::default();
+    let mut add = |c: &[View]| {
+        let (pos, flag): (Vec<i32>, Vec<u16>) = c.iter().map(|v| (v.pos, v.flag)).unzip();
+        let mut mate = vec![0u32; c.len()];
+        let mut seen = HashMap::new();
+        for (i, v) in c.iter().enumerate().filter(|x| x.1.flag & 0x901 == 1) {
+            match seen.remove(v.name) {
+                Some(j) => mate[j] = (i - j) as u32,
+                None => drop(seen.insert(v.name, i)),
+            }
+        }
+        for (i, code) in pair_codes(&pos, &flag, &mate, dist).into_iter().enumerate() {
+            by_read[0].extend(pos[i].to_le_bytes());
+            by_read[1].push(code);
+            if code == 255 {
+                by_read[2].extend(flag[i].to_le_bytes());
+                by_read[3].extend(mate[i].to_le_bytes())
+            }
+        }
+        let p = Place::encode(&pos, &flag, &mate).unwrap_or_else(|| Place::listed(pos, flag, mate));
+        for (o, d) in by_fragment.iter_mut().zip(p.columns()) {
+            o.extend(d)
+        }
+    };
+    for s in src.iter().step_by(src.len().div_ceil(64)) {
+        let v: Vec<View> = s.q.iter().map(|r| view(r)).collect();
+        v.chunk_by(|a, b| a.tid == b.tid).for_each(&mut add)
+    }
+    let size = |d: &[Vec<u8>], width: &[usize]| -> usize {
+        let one = |(d, &w): (&Vec<u8>, &usize)| d.chunks(WC * w).map(|c| pack_fast(c, w).len()).sum::<usize>();
+        d.iter().zip(width).map(one).sum()
+    };
+    size(&by_fragment, &Place::WIDTHS) <= size(&by_read, &[4, 1, 2, 4])
 }
 
 /// Base counts of the whole cohort for the stretch of genome being worked on. Nothing is assumed about which positions
@@ -359,7 +409,7 @@ impl Clock {
     }
 }
 
-const H: usize = 46;
+const H: usize = 47;
 const HOT: [&str; H] = [
     "reads/pos",
     "reads/flag",
@@ -407,6 +457,7 @@ const HOT: [&str; H] = [
     "extra/off",
     "extra/base",
     "branch/allele",
+    "templates/source",
 ];
 const D_IUPAC_MSG: &str = "ambiguous base other than N: not supported by the prototype";
 #[derive(Default)]
@@ -419,7 +470,7 @@ struct Cell {
     nt: u32,
     hot: Vec<Vec<u8>>,
     int: Vec<([u8; 2], Vec<i32>)>,
-    rag: Vec<([u8; 2], Vec<u32>, Vec<u8>)>,
+    rag: Vec<([u8; 2], Column)>,
 }
 type Dict<K, V> = (HashMap<K, V>, Vec<K>);
 const NEW: u64 = 1 << 63; // a fragment that starts in this cell; its final number is known after the cells are joined
@@ -429,7 +480,7 @@ impl Cell {
     fn build(
         recs: &[Vec<u8>],
         rf: &Reference,
-        rg: &[u8],
+        from: &mut Sources,
         o: &Opts,
         policy: &Quals,
         fix: Option<&Fix>,
@@ -447,6 +498,7 @@ impl Cell {
         let mut e = Cell { n: vs.len(), hot: vec![vec![]; H], ..Default::default() };
         e.hot[6].reserve(vs.len() * l);
         let mut mate = vec![0i32; vs.len()];
+        let mut source = vec![0u16; vs.len()];
         let mut seen: HashMap<&[u8], usize> = HashMap::with_capacity(vs.len());
         for (i, v) in vs.iter().enumerate() {
             if v.flag & 0x901 == 1 {
@@ -685,24 +737,12 @@ impl Cell {
                     }
                 }
                 e.nt += 1;
-                let mut f = v.name.rsplitn(5, |&b| b == b':');
-                let n = |x: Option<&[u8]>| {
-                    x.and_then(|x| {
-                        if x.is_empty()
-                            || x.len() > 9
-                            || (x.len() > 1 && x[0] == b'0')
-                            || !x.iter().all(|c| c.is_ascii_digit())
-                        {
-                            None
-                        } else {
-                            Some(x.iter().fold(0u32, |a, c| a * 10 + (c - 48) as u32))
-                        }
-                    })
-                };
-                let (y, x, b, a) = (n(f.next()), n(f.next()), n(f.next()), n(f.next()));
-                let pre = f.next().filter(|q| q.iter().filter(|&&c| c == b':').count() == 2);
-                let (pi, a, b, x, y) = match (pre, a, b, x, y) {
-                    (Some(q), Some(a @ 0..=255), Some(b @ 0..=65535), Some(x), Some(y)) => (
+                let parts = name_parts(v.name);
+                let rg = if o.drop_tags.iter().any(|d| d == "RG") { None } else { group(v.tags) };
+                source[i] = from.number(parts.map(|p| (p.0, p.1)), rg);
+                h[46].extend(source[i].to_le_bytes());
+                let (pi, lane, tile, x, y) = match parts {
+                    Some((q, lane, tile, x, y)) => (
                         match e.pre.0.get(q) {
                             Some(&z) => z,
                             None => {
@@ -713,25 +753,28 @@ impl Cell {
                                 z
                             }
                         },
-                        a,
-                        b,
+                        lane,
+                        tile,
                         x,
                         y,
                     ),
-                    _ => (u16::MAX, 0, 0, 0, 0),
+                    None => (u16::MAX, 0, 0, 0, 0),
                 };
                 h[17].extend(pi.to_le_bytes());
-                h[18].push(a as u8);
+                h[18].push(lane);
                 if o.names {
                     if pi == u16::MAX {
                         raw = v.name.len() as u16;
                         h[23].extend(v.name)
                     }
                     h[22].extend(raw.to_le_bytes());
-                    h[19].extend((b as u16).to_le_bytes());
+                    h[19].extend(tile.to_le_bytes());
                     h[20].extend(x.to_le_bytes());
                     h[21].extend(y.to_le_bytes())
                 }
+            }
+            if mate[i] < 0 {
+                source[i] = source[(i as i32 + mate[i]) as usize]
             }
             h[26].extend(raw.to_le_bytes());
             let mut calc = None;
@@ -774,7 +817,7 @@ impl Cell {
                     der |= D_MC;
                     continue;
                 }
-                if &t == b"RG" && val == rg {
+                if k == *b"RGZ" && from.group(source[i]) == Some(val) {
                     der |= D_RG;
                     continue;
                 }
@@ -800,13 +843,13 @@ impl Cell {
                     c.push(num(&k, val) as i32)
                 } else {
                     let j = e.rag.iter().position(|x| x.0 == t).unwrap_or_else(|| {
-                        e.rag.push((t, vec![], vec![]));
+                        e.rag.push((t, Column::default()));
                         e.rag.len() - 1
                     });
-                    let c = &mut e.rag[j];
-                    c.1.resize(i, 0);
-                    c.1.push(val.len() as u32);
-                    c.2.extend(val)
+                    let c = &mut e.rag[j].1;
+                    c.0.resize(i, 0);
+                    c.0.push(val.len() as u32);
+                    c.1.extend(val)
                 }
             }
             let si = match e.set.0.get(&sig) {
@@ -825,7 +868,7 @@ impl Cell {
             x.1.resize(e.n, i32::MIN)
         }
         for x in &mut e.rag {
-            x.1.resize(e.n, 0)
+            x.1 .0.resize(e.n, 0)
         }
         let (mut ps, mut fs, mut ms) = (vec![], vec![], vec![]);
         for i in 0..e.n {
@@ -835,28 +878,8 @@ impl Cell {
         }
         if by_fragment {
             let p = Place::encode(&ps, &fs, &ms).unwrap_or_else(|| Place::listed(ps, fs, ms));
-            let h = &mut e.hot;
-            for x in &p.start {
-                h[34].extend(x.to_le_bytes())
-            }
-            for x in &p.insert {
-                h[35].extend(x.to_le_bytes())
-            }
-            h[36] = p.second;
-            for x in &p.pos {
-                h[37].extend(x.to_le_bytes())
-            }
-            for x in &p.flag {
-                h[38].extend(x.to_le_bytes())
-            }
-            for x in &p.mate {
-                h[39].extend(x.to_le_bytes())
-            }
-            for x in &p.row {
-                h[40].extend(x.to_le_bytes())
-            }
-            for x in &p.shift {
-                h[41].extend(x.to_le_bytes())
+            for (o, d) in e.hot[34..42].iter_mut().zip(p.columns()) {
+                *o = d
             }
         } else {
             let c = pair_codes(&ps, &fs, &ms, dist);
@@ -874,13 +897,13 @@ impl Cell {
 
 /// Where a ragged column stands at every chunk edge.
 #[derive(Default)]
-struct Edge {
-    t: u64,
+pub(crate) struct Edge {
+    pub t: u64,
     row: usize,
-    out: Vec<u64>,
+    pub out: Vec<u64>,
 }
 impl Edge {
-    fn feed(&mut self, v: impl Iterator<Item = u64>) {
+    pub fn feed(&mut self, v: impl Iterator<Item = u64>) {
         for x in v {
             if self.row.is_multiple_of(RC) {
                 self.out.push(self.t)
@@ -943,7 +966,10 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         let a = starts[t] + (w - win0[t]) * o.window;
         (a, (a + o.window).min(starts[t + 1]))
     };
-    src.par_iter_mut().for_each(|s| s.probe(2000));
+    src.par_iter_mut().for_each(|s| {
+        s.skip = o.drop_duplicates;
+        s.probe(2000)
+    });
     let l = o.read_len.unwrap_or_else(|| {
         let v: Vec<usize> = src.iter().flat_map(|s| &s.q).map(|r| i32at(r, 16) as usize).collect();
         let (lo, hi) = (*v.iter().min().expect("no reads"), *v.iter().max().unwrap());
@@ -965,17 +991,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         d.sort_unstable();
         d.get(d.len() / 2).copied().unwrap_or(0) as i64
     };
-    // fragments are the smallest layout unless many reads share a position, as in very deep data
-    let frags = o.profile != Profile::Open && {
-        let (mut same, mut all) = (0usize, 0usize);
-        for s in &src {
-            for (a, b) in s.q.iter().zip(s.q.iter().skip(1)) {
-                all += 1;
-                same += (i32at(a, 0) == i32at(b, 0) && i32at(a, 4) == i32at(b, 4)) as usize
-            }
-        }
-        same * 20 < all.max(1)
-    };
+    let frags = o.profile != Profile::Open && fragments_are_smaller(&src, dist);
     let (usual, common) = usual_quality(&src);
     // the cohort can only judge its own reads when enough of them overlap
     let depth = src.iter().map(|s| s.bases).sum::<f64>() / glen as f64;
@@ -1033,34 +1049,36 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
                 return Some(a);
             }
             let (dt, ch, dim) = match (g, n) {
-                ("reads", "pos") => ("int32", RC, "read"),
-                ("mate", "fragment") => ("uint64", RC, "mate_exception"),
-                ("mate", _) => ("int32", RC, "mate_exception"),
-                ("reads", "cigar_id" | "mate_fwd") => ("uint32", RC, "read"),
-                ("reads", "mapq" | "derived" | "pair_code") => ("uint8", RC, "read"),
-                ("reads", _) => ("uint16", RC, "read"),
-                ("pairs", "flag") => ("uint16", RC, "pair_exception"),
-                ("pairs", _) => ("uint32", RC, "pair_exception"),
-                ("templates", "x" | "y") => ("uint32", RC, "template"),
-                ("templates", "lane") => ("uint8", RC, "template"),
+                ("reads", "pos") => ("int32", WC, "read"),
+                ("mate", "fragment") => ("uint64", WC, "mate_exception"),
+                ("mate", _) => ("int32", WC, "mate_exception"),
+                ("reads", "cigar_id" | "mate_fwd") => ("uint32", WC, "read"),
+                ("reads", "mapq" | "derived" | "pair_code") => ("uint8", WC, "read"),
+                ("reads", _) => ("uint16", WC, "read"),
+                ("pairs", "flag") => ("uint16", WC, "pair_exception"),
+                ("pairs", _) => ("uint32", WC, "pair_exception"),
+                // neighbouring fragments of a deep sample share few patterns here, and small chunks adapt better
+                ("templates", "run_id") => ("uint16", RC, "template"),
+                ("templates", "x" | "y") => ("uint32", WC, "template"),
+                ("templates", "lane") => ("uint8", WC, "template"),
                 ("templates", "name_bytes") => ("uint8", EC, "name_byte"),
-                ("templates", _) => ("uint16", RC, "template"),
-                ("corrections", "count") => ("uint16", RC, "read"),
+                ("templates", _) => ("uint16", WC, "template"),
+                ("corrections", "count") => ("uint16", WC, "read"),
                 ("corrections", "off") => ("uint16", EC, "correction"),
                 ("corrections", _) => ("uint8", EC, "correction"),
                 ("sub", "off") => ("uint16", EC, "substitution"),
                 ("sub", _) => ("uint8", EC, "substitution"),
-                ("fragments", "start") => ("int32", RC, "fragment"),
-                ("fragments", "insert") => ("uint16", RC, "fragment"),
-                ("fragments", _) => ("uint8", RC, "fragment"),
+                ("fragments", "start") => ("int32", WC, "fragment"),
+                ("fragments", "insert") => ("uint16", WC, "fragment"),
+                ("fragments", _) => ("uint8", WC, "fragment"),
                 ("extra", "off") => ("uint16", EC, "extra"),
                 ("extra", _) => ("uint8", EC, "extra"),
                 ("branch", _) => ("uint8", EC, "crossing"),
-                ("singles", "pos") => ("int32", RC, "single"),
-                ("singles", "flag") => ("uint16", RC, "single"),
-                ("singles", _) => ("uint32", RC, "single"),
-                ("order", "row") => ("uint32", RC, "reordered"),
-                ("order", _) => ("uint16", RC, "reordered"),
+                ("singles", "pos") => ("int32", WC, "single"),
+                ("singles", "flag") => ("uint16", WC, "single"),
+                ("singles", _) => ("uint32", WC, "single"),
+                ("order", "row") => ("uint32", WC, "reordered"),
+                ("order", _) => ("uint16", WC, "reordered"),
                 _ => ("uint8", EC, "literal_base"),
             };
             let mut a = Arr::new(k, dt, None, ch, Kind::Plain, json!(0), &[dim], none.clone());
@@ -1081,6 +1099,13 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
                 a.stored = graph;
                 a.hashed = false
             }
+            // run, lane and read group in one number; stock tools also find run and lane by themselves in the open profile
+            if matches!(*k, "templates/run_id" | "templates/lane") {
+                a.stored = !coded
+            }
+            if *k == "templates/source" {
+                a.hashed = false
+            }
             if matches!(g, "fragments" | "singles" | "order") {
                 a.stored = frags;
                 a.hashed = false
@@ -1090,7 +1115,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         .collect();
     let ix = |n: &str| HOT.iter().position(|x| *x == n).unwrap();
     let mut ints: Vec<([u8; 2], Arr)> = vec![];
-    let mut rags: Vec<([u8; 2], Arr, Arr, Edge)> = vec![];
+    let mut texts: Vec<Text> = vec![];
     let mut few: Vec<([u8; 2], Arr, Edge)> = vec![];
     let mut sizes: Vec<(String, usize)> = vec![];
     let mut edges: Vec<(&str, usize, Edge)> = [
@@ -1117,6 +1142,9 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
                 .map_or(vec![], |x| x.split(['\t', '\n']).next().unwrap().bytes().chain([0]).collect())
         })
         .collect();
+    let use_groups = !o.drop_tags.iter().any(|d| d == "RG");
+    let mut sources: Vec<Sources> =
+        src.iter().map(|s| Sources::new(s.q.iter().map(|r| view(r)).map(|v| (v.name, v.tags)), use_groups)).collect();
     let mut read_ptr = vec![0u64];
     let mut cellp: [Vec<u64>; 3] = [vec![0], vec![0], vec![0]];
     let mut branches = vec![0u64];
@@ -1196,12 +1224,13 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         let fx = if fix.on { Some(&fix) } else { None };
         let cells: Vec<Cell> = recs
             .into_par_iter()
+            .zip(&mut sources)
             .enumerate()
-            .map(|(s, r)| {
+            .map(|(s, (r, from))| {
                 Cell::build(
                     &r,
                     &rf,
-                    &rgs[s],
+                    from,
                     o,
                     policy,
                     fx,
@@ -1354,58 +1383,8 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
             }
         }
         for t in cells.iter().flat_map(|c| c.rag.iter().map(|x| x.0)) {
-            if !rags.iter().any(|x| x.0 == t) {
-                let n = String::from_utf8_lossy(&t).to_string();
-                let mut a = Arr::new(
-                    &format!("tags/{n}_len"),
-                    "uint32",
-                    None,
-                    RC,
-                    Kind::Plain,
-                    json!(0),
-                    &["read"],
-                    none.clone(),
-                );
-                if coded {
-                    a.stored = false;
-                    let mut v = Arr::new(
-                        &format!("tags/{n}_lens"),
-                        "uint32",
-                        None,
-                        RC,
-                        Kind::Plain,
-                        json!(0),
-                        &[&format!("{n}_text")],
-                        none.clone(),
-                    );
-                    v.hashed = false;
-                    let mut e = Edge::default();
-                    e.feed(std::iter::repeat_n(0, before));
-                    few.push((t, v, e))
-                }
-                let mut e = Edge::default();
-                let mut k = before;
-                while k > 0 {
-                    let m = k.min(1 << 20);
-                    a.push(&st, &vec![0; m * 4]);
-                    k -= m
-                }
-                e.feed(std::iter::repeat_n(0, before));
-                rags.push((
-                    t,
-                    a,
-                    Arr::new(
-                        &format!("tags/{n}_bytes"),
-                        "uint8",
-                        None,
-                        EC,
-                        Kind::Plain,
-                        json!(0),
-                        &[&format!("{n}_byte")],
-                        none.clone(),
-                    ),
-                    e,
-                ))
+            if !texts.iter().any(|x| x.tag == t) {
+                texts.push(Text::new(&st, t, coded, before, &rf.names))
             }
         }
         clock.lap("index");
@@ -1488,31 +1467,15 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
                                     .collect::<Vec<u8>>(),
                             );
                             e.feed(x.1.iter().map(|&v| (v != i32::MIN) as u64))
-                        } else if let Some(x) = c.rag.iter().find(|x| x.0 == *t) {
-                            a.push(
-                                &st,
-                                &x.1.iter().filter(|&&v| v > 0).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
-                            );
-                            e.feed(x.1.iter().map(|&v| (v > 0) as u64))
                         } else {
                             e.feed(std::iter::repeat_n(0, c.n))
                         }
                     }
                 });
-                rags.par_iter_mut().for_each(|(t, a, b, e)| {
-                    for c in &cells {
-                        match c.rag.iter().find(|x| x.0 == *t) {
-                            Some(x) => {
-                                a.push(&st, &x.1.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
-                                b.push(&st, &x.2);
-                                e.feed(x.1.iter().map(|&v| v as u64))
-                            }
-                            None => {
-                                a.push(&st, &vec![0; c.n * 4]);
-                                e.feed(std::iter::repeat_n(0, c.n))
-                            }
-                        }
-                    }
+                texts.par_iter_mut().for_each(|t| {
+                    let c: Vec<_> =
+                        cells.iter().map(|c| (c.n, c.rag.iter().find(|x| x.0 == t.tag).map(|x| &x.1))).collect();
+                    t.push(&st, &c)
                 })
             },
             // judging a window needs the one after it, so stay two ahead when the cohort is studied
@@ -1527,11 +1490,23 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         clock.lap("compress, write, read ahead")
     }
     // ---- finish ----
+    if o.drop_duplicates {
+        match src.iter().map(|s| s.skipped).sum::<u64>() {
+            0 => {
+                eprintln!("note: no read is marked as a duplicate; mark them first, for example with samtools markdup")
+            }
+            n => eprintln!("note: left out {n} reads marked as duplicates"),
+        }
+    }
     let q = arrs[ix("reads/qual")].as_mut().unwrap();
     assert!(!q.hold); // a column that never changes is one attribute, not an array
     let fixed_len = arrs[ix("reads/length")].as_ref().unwrap().constant().map(|x| u16at(x, 0));
     if fixed_len.is_some() {
         arrs[ix("reads/length")] = None
+    }
+    // samples from a single lane and read group: the table in headers/sources says it all
+    if arrs[ix("templates/source")].as_ref().unwrap().constant() == Some(&[0, 0]) {
+        arrs[ix("templates/source")] = None
     }
     for a in arrs.into_iter().flatten().chain(ints.into_iter().map(|x| x.1)) {
         if let Some(p) = a.name_if_used() {
@@ -1570,16 +1545,8 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
             sizes.push(($p.to_string(), n));
         }};
     }
-    for (t, a, b, e) in rags {
-        let n = String::from_utf8_lossy(&t).to_string();
-        let (p, q) = (format!("tags/{n}_len"), format!("tags/{n}_bytes"));
-        let k = a.close(&mut st);
-        if k > 0 {
-            sizes.push((p, k))
-        }
-        let k = b.close(&mut st);
-        sizes.push((q, k));
-        put!(&format!("tags/{n}_ptr"), "uint64", &b64(&e.out), RC, 0, "read_chunk", none.clone())
+    for t in texts {
+        sizes.extend(t.close(&mut st))
     }
     put!(
         "index/read_ptr",
@@ -1655,6 +1622,30 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         "json_byte",
         "read groups of every sample, as JSON text",
     );
+    let run = |r: &[u8]| pdict.0.get(r).copied().unwrap_or(u16::MAX);
+    let table = json!(sources.iter().map(|s| s.json(run)).collect::<Vec<_>>());
+    let mut a = Arr::new(
+        "headers/sources",
+        "uint8",
+        None,
+        1 << 20,
+        Kind::Plain,
+        json!(0),
+        &["json_byte"],
+        json!({"long_name":"run number, lane and read group behind each value of templates/source, per sample, as JSON text"}),
+    );
+    // runs and lanes count towards the content ID by themselves; so do read groups, unless the header alone tells them
+    a.hashed = sources.iter().zip(&rgs).any(|(s, g)| s.several(g));
+    a.push(&st, table.to_string().as_bytes());
+    let n = a.close(&mut st);
+    sizes.push(("headers/sources".into(), n));
+    let mut quiet = |name: &str, dt: &str, d: &[u8], chunk: usize, dim: &str, what: &str| {
+        let mut a = Arr::new(name, dt, None, chunk, Kind::Plain, json!(0), &[dim], json!({"long_name":what}));
+        a.hashed = false;
+        a.push(&st, d);
+        let n = a.close(&mut st);
+        sizes.push((name.into(), n))
+    };
     quiet("headers/ptr", "uint64", &b64(&at), 4096, "header_edge", "where each sample's header starts");
     for (k, _, e) in &edges {
         if e.out.is_empty() || (*k == "pair" && (!coded || frags)) {
@@ -1773,7 +1764,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
     let text = |v: &Vec<Vec<u8>>| v.iter().map(|x| String::from_utf8_lossy(x).to_string()).collect::<Vec<_>>();
     st.finish(json!({"seqzarr":{"version":VERSION,"layout":"short","read_length":fixed_len,"reads_per_chunk":RC,"window":o.window,"pair_distance":dist,"base_differences":if graph {"branches"} else {"list"},"placement":if frags {"fragments"} else if coded {"pair_codes"} else {"plain"},"contigs":contigs,"reference":if o.embed_ref {"embedded"} else {"external"},
         "samples":names.iter().map(|b| stem(b)).collect::<Vec<_>>(),"headers":src.iter().map(|b| b.header.clone()).collect::<Vec<_>>(),"rg_ids":rgs.iter().map(|r| String::from_utf8_lossy(r).trim_end_matches('\0').to_string()).collect::<Vec<_>>(),"tag_sets":text(&sdict.1),"quality_policy":policy_text,"usual_quality":if auto || matches!(asked, Quals::Sites { .. }) { json!(usual) } else { Value::Null },
-        "base_correction":correct.map(|p| json!({"min_probability":p,"undo_log":o.undo_log,"measured_error_rate":fix.err[..42].iter().map(|x| (x * 1e6).round() / 1e6).collect::<Vec<_>>()})),"dropped_tags":o.drop_tags,"read_names":if o.names {"exact"} else {"row"},
+        "base_correction":correct.map(|p| json!({"min_probability":p,"undo_log":o.undo_log,"measured_error_rate":fix.err[..42].iter().map(|x| (x * 1e6).round() / 1e6).collect::<Vec<_>>()})),"dropped_tags":o.drop_tags,"dropped_duplicates":if o.drop_duplicates { json!(src.iter().map(|s| s.skipped).collect::<Vec<_>>()) } else { Value::Null },"read_names":if o.names {"exact"} else {"row"},
         "runs":text(&pdict.1).iter().map(|t| { let f: Vec<&str> = t.split(':').collect(); json!({"instrument":f[0],"run":f.get(1),"flowcell":f.get(2)}) }).collect::<Vec<_>>(),
         "name_prefixes":text(&pdict.1)}}));
     clock.lap("finish: tables, genome, metadata");
