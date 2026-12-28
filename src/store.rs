@@ -1,5 +1,5 @@
 //! Cohort store: many coordinate-sorted BAMs -> one Zarr v3 store, and back.
-use crate::{bam::*, convert::*, genome::*, zarr::*};
+use crate::{bam::*, genome::*, zarr::*};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::{collections::HashMap, path::Path};
@@ -304,162 +304,6 @@ pub fn site_map(p: &Path, rf: &Reference) -> Vec<u64> {
     m
 }
 
-/// Raw paired FASTQ straight into a store: place each pair by syncmers, sort, encode. No aligner and no BAM on disk.
-pub fn ingest(
-    pairs: &[(std::path::PathBuf, std::path::PathBuf)],
-    names: &[std::path::PathBuf],
-    fa: &Path,
-    out: &Path,
-    o: &Opts,
-) -> (Vec<(String, usize)>, usize, usize) {
-    use crate::map::Index;
-    let rf = Reference::fasta(fa);
-    let ix = Index::new(&rf);
-    let refs: Vec<(String, u32)> =
-        (0..rf.names.len()).map(|t| (rf.names[t].clone(), (rf.start[t + 1] - rf.start[t]) as u32)).collect();
-    let sq: String = refs.iter().map(|r| format!("@SQ\tSN:{}\tLN:{}\n", r.0, r.1)).collect();
-    let rd = |p: &Path| -> Vec<u8> {
-        let b = std::fs::read(p).unwrap();
-        if b.starts_with(&[31, 139]) {
-            let mut o = vec![];
-            std::io::Read::read_to_end(&mut flate2::read::MultiGzDecoder::new(&b[..]), &mut o).unwrap();
-            o
-        } else {
-            b
-        }
-    };
-    let mut placed = 0;
-    let mut total = 0;
-    let files: Vec<Bam> = pairs
-        .iter()
-        .zip(names)
-        .map(|((a, b), n)| {
-            let id = n.to_string_lossy().to_string();
-            let (x, y) = rayon::join(|| rd(a), || rd(b));
-            let recs = |d: &[u8]| -> Vec<(usize, usize, usize, usize, usize, usize)> {
-                let mut v = vec![];
-                let nl: Vec<usize> = d.iter().enumerate().filter(|x| *x.1 == b'\n').map(|x| x.0).collect();
-                assert!(nl.len().is_multiple_of(4), "FASTQ must have 4 lines per read");
-                let mut s = 0;
-                for q in nl.chunks(4) {
-                    v.push((s + 1, q[0], q[0] + 1, q[1], q[2] + 1, q[3]));
-                    s = q[3] + 1
-                }
-                v
-            };
-            let (rx, ry) = (recs(&x), recs(&y));
-            assert_eq!(rx.len(), ry.len(), "mates differ in number");
-            let mut out: Vec<Vec<u8>> = rx
-                .par_iter()
-                .zip(&ry)
-                .flat_map_iter(|(p, q)| {
-                    let code = |d: &[u8], r: &(usize, usize, usize, usize, usize, usize)| -> Vec<u8> {
-                        d[r.2..r.3]
-                            .iter()
-                            .map(|b| match b {
-                                b'A' => 0,
-                                b'C' => 1,
-                                b'G' => 2,
-                                b'T' => 3,
-                                b'N' => 4,
-                                _ => panic!("ambiguous base other than N"),
-                            })
-                            .collect()
-                    };
-                    let s = [code(&x, p), code(&y, q)];
-                    let ql = [&x[p.4..p.5], &y[q.4..q.5]];
-                    let nm = x[p.0..p.1].split(|b| *b == b' ').next().unwrap();
-                    let nm = nm.strip_suffix(b"/1").unwrap_or(nm);
-                    let h = ix.pair(&s[0], &s[1]);
-                    let loc: Vec<Option<(i32, i32, Vec<u32>, bool, u8)>> = (0..2)
-                        .map(|k| {
-                            h[k].and_then(|z| {
-                                let t = rf.start.partition_point(|&a| a <= z.pos) - 1;
-                                let l = s[k].len() as u32;
-                                let cg = if z.gap == 0 {
-                                    vec![l << 4]
-                                } else if z.gap > 0 {
-                                    vec![(z.cut as u32) << 4, (z.gap as u32) << 4 | 2, (l - z.cut as u32) << 4]
-                                } else {
-                                    let g = -z.gap as u32;
-                                    vec![(z.cut as u32) << 4, g << 4 | 1, (l - z.cut as u32 - g) << 4]
-                                };
-                                let p = (z.pos - rf.start[t]) as i32;
-                                if z.pos + ref_span(&cg) as usize > rf.start[t + 1] {
-                                    None
-                                } else {
-                                    Some((t as i32, p, cg, z.rev, z.mapq))
-                                }
-                            })
-                        })
-                        .collect();
-                    (0..2)
-                        .map(|k| {
-                            let (me, mt) = (&loc[k], &loc[1 - k]);
-                            let mut fl = 1u16 | if k == 0 { 64 } else { 128 };
-                            if me.is_none() {
-                                fl |= 4
-                            }
-                            if mt.is_none() {
-                                fl |= 8
-                            }
-                            if me.as_ref().is_some_and(|m| m.3) {
-                                fl |= 16
-                            }
-                            if mt.as_ref().is_some_and(|m| m.3) {
-                                fl |= 32
-                            }
-                            let at = me.as_ref().or(mt.as_ref());
-                            let mat = mt.as_ref().or(me.as_ref());
-                            let (t, p) = at.map_or((-1, -1), |a| (a.0, a.1));
-                            let (t2, p2) = mat.map_or((-1, -1), |a| (a.0, a.1));
-                            let none = vec![];
-                            let cg = me.as_ref().map_or(&none, |m| &m.2);
-                            let tl = if let (Some(a), Some(b)) = (me, mt) {
-                                if a.0 == b.0 {
-                                    if a.3 != b.3 {
-                                        let v = tlen(a.1, &a.2, b.1, &b.2, k == 0);
-                                        if v.abs() < 1000 {
-                                            fl |= 2
-                                        }
-                                        v
-                                    } else {
-                                        tlen(a.1, &a.2, b.1, &b.2, k == 0)
-                                    }
-                                } else {
-                                    0
-                                }
-                            } else {
-                                0
-                            };
-                            let rev = fl & 16 != 0;
-                            let sq: Vec<u8> = if rev {
-                                s[k].iter().rev().map(|&b| NIB[if b < 4 { 3 - b } else { 4 } as usize]).collect()
-                            } else {
-                                s[k].iter().map(|&b| NIB[b as usize]).collect()
-                            };
-                            let mut q: Vec<u8> = ql[k].iter().map(|b| b - 33).collect();
-                            if rev {
-                                q.reverse()
-                            }
-                            let tg: Vec<u8> = b"RGZ".iter().copied().chain(id.bytes()).chain([0]).collect();
-                            build(t, p, me.as_ref().map_or(0, |m| m.4), fl, t2, p2, tl, nm, cg, &sq, &q, &tg)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            total += out.len();
-            placed += out.par_iter().filter(|r| u16at(r, 14) & 4 == 0).count();
-            out.par_sort_by_key(|r| (i32at(r, 0) as u32, i32at(r, 4)));
-            Bam {
-                header: format!("@HD\tVN:1.6\tSO:coordinate\n{sq}@RG\tID:{id}\tSM:{id}\n@PG\tID:seqzarr\tPN:seqzarr\n"),
-                refs: refs.clone(),
-                recs: out,
-            }
-        })
-        .collect();
-    (run(files.into_iter().map(Source::mem).collect(), names, fa, out, o), placed, total)
-}
 /// ISO 8601 run date to whole seconds since 1970 (UTC).
 pub fn epoch(s: &str) -> Option<i64> {
     let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
@@ -588,7 +432,11 @@ fn order(start: &[i32], insert: &[u16], pos: &[i32]) -> Vec<u64> {
     v
 }
 impl Place {
-    /// None when the cell cannot be described this way (unsorted ties too far apart); callers then use pair codes.
+    /// Every read listed in full, in its own order. Larger, but nothing can be too far out of order.
+    pub fn listed(pos: Vec<i32>, flag: Vec<u16>, mate: Vec<u32>) -> Place {
+        Place { pos, flag, mate, ..Default::default() }
+    }
+    /// None when reads at one position are too far out of the usual order for `shift`; use `listed` for such a cell.
     pub fn encode(pos: &[i32], flag: &[u16], mate: &[u32]) -> Option<Place> {
         let n = pos.len();
         let mut o = Place::default();
@@ -676,12 +524,76 @@ fn unplace(p: &Place, f: [std::ops::Range<usize>; 3]) -> (Vec<i32>, Vec<u16>, Ve
     (pos, flag, mate)
 }
 
+/// Where each (window, sample) cell starts in the read table. Read in pieces of 1,024 cells, because the whole index of a
+/// large cohort takes tens of megabytes.
+pub struct Ptr {
+    z: std::sync::Arc<Reader>,
+    n: usize,
+    /// Every 1,024th value, to find the piece that holds a row.
+    coarse: Vec<u64>,
+    parts: Vec<std::sync::OnceLock<Vec<u64>>>,
+}
+const CELLS: usize = 1024;
+impl Ptr {
+    fn open(z: std::sync::Arc<Reader>) -> Self {
+        let n = z.rows("index/read_ptr");
+        let k = n.div_ceil(CELLS);
+        if z.has("index/read_ptr_coarse") {
+            let coarse = z.u64s("index/read_ptr_coarse", 0, k);
+            return Ptr { z, n, coarse, parts: (0..k).map(|_| Default::default()).collect() };
+        }
+        let all = z.u64s("index/read_ptr", 0, n);
+        let coarse = all.iter().copied().step_by(CELLS).collect();
+        Ptr { z, n, coarse, parts: all.chunks(CELLS).map(|c| std::sync::OnceLock::from(c.to_vec())).collect() }
+    }
+    fn part(&self, i: usize) -> &[u64] {
+        self.parts[i].get_or_init(|| {
+            let b = self.z.read_alone("index/read_ptr", i * CELLS, ((i + 1) * CELLS).min(self.n));
+            b.chunks_exact(8).map(|x| u64::from_le_bytes(x.try_into().unwrap())).collect()
+        })
+    }
+    #[inline]
+    pub fn at(&self, i: usize) -> usize {
+        self.part(i / CELLS)[i % CELLS] as usize
+    }
+    /// Fetch the pieces that hold these cells together. Local stores skip it.
+    pub fn warm(&self, cells: impl Iterator<Item = usize>) {
+        if self.z.far.is_none() {
+            return;
+        }
+        let mut p: Vec<usize> = cells.map(|c| c / CELLS).filter(|&i| self.parts[i].get().is_none()).collect();
+        p.sort_unstable();
+        p.dedup();
+        let r: Vec<_> = p.iter().map(|&i| ("index/read_ptr", i * CELLS, (i + 1) * CELLS)).collect();
+        for r in r.chunks(64) {
+            self.z.warm(r)
+        }
+    }
+    /// How many leading cell edges satisfy x <= row (`or_equal`) or x < row.
+    fn before(&self, row: usize, or_equal: bool) -> usize {
+        let f = |x: &u64| if or_equal { *x as usize <= row } else { (*x as usize) < row };
+        let i = self.coarse.partition_point(f);
+        if i == 0 {
+            0
+        } else {
+            (i - 1) * CELLS + self.part(i - 1).partition_point(f)
+        }
+    }
+    /// The cell that holds a row.
+    pub fn cell(&self, row: usize) -> usize {
+        self.before(row, true) - 1
+    }
+    /// The first cell edge at or after a row.
+    pub fn edge(&self, row: usize) -> usize {
+        self.before(row, false)
+    }
+}
+#[derive(Clone)]
 pub struct Cohort {
     /// Base differences at varying positions are stored as branches, see `Span::branch`.
     graph: bool,
-    sites: Vec<u32>,
-    alt: Vec<u8>,
-    near: Vec<u32>, // first site at or after every 4,096th genome base
+    /// Windows present in a saved selection; None in a whole store.
+    pub only: Option<std::collections::HashSet<u32>>,
     eqx: bool,
     rgs: Vec<Vec<u8>>,
     dist: i64,
@@ -689,11 +601,11 @@ pub struct Cohort {
     pub original: bool,
     rl: Option<u16>,
     pub z: std::sync::Arc<Reader>,
-    pub rf: Genome,
+    pub rf: std::sync::Arc<Genome>,
     pub ns: usize,
     pub nw: usize,
     pub window: usize,
-    pub ptr: Vec<u64>,
+    pub ptr: std::sync::Arc<Ptr>,
     cig: Vec<Vec<u32>>,
     sets: Vec<Vec<u8>>,
     pre: Vec<String>,
@@ -704,24 +616,26 @@ fn strs(v: &Value) -> Vec<String> {
     v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
 }
 /// Columns for reads a..b, with ragged cursors already placed at read a.
-struct Span {
-    nfix: Vec<u16>,
-    foff: Vec<u16>,
-    fbase: Vec<u8>,
-    fqual: Vec<u8>,
-    pos: Vec<i32>,
-    len: Vec<u16>,
-    cid: Vec<u32>,
-    nsub: Vec<u16>,
-    off: Vec<u16>,
-    base: Vec<u8>,
-    lit: Vec<u8>,
+pub(crate) struct Span {
+    pub nfix: Vec<u16>,
+    pub foff: Vec<u16>,
+    pub fbase: Vec<u8>,
+    pub fqual: Vec<u8>,
+    pub pos: Vec<i32>,
+    pub len: Vec<u16>,
+    pub cid: Vec<u32>,
+    pub nsub: Vec<u16>,
+    pub off: Vec<u16>,
+    pub base: Vec<u8>,
+    pub lit: Vec<u8>,
     /// Which base each read shows at each varying position it crosses: 0 the common one, 1 the second.
-    branch: Vec<u8>,
+    pub branch: Vec<u8>,
 }
 impl Cohort {
     pub fn open(p: &Path, fa: Option<&Path>) -> Self {
-        let z = Reader::open(p);
+        Self::from_reader(Reader::open(p), fa)
+    }
+    pub fn from_reader(z: Reader, fa: Option<&Path>) -> Self {
         let a = z.meta["attributes"]["seqzarr"].clone();
         let ct = a["contigs"].as_array().unwrap();
         let names: Vec<String> = ct.iter().map(|c| c["name"].as_str().unwrap().into()).collect();
@@ -730,15 +644,22 @@ impl Cohort {
             start.push(start.last().unwrap() + c["length"].as_u64().unwrap() as usize)
         }
         let z = std::sync::Arc::new(z);
-        let mut patches = vec![];
-        if z.has("consensus/position") {
-            let n = z.rows("consensus/position");
-            patches = z.u32s("consensus/position", 0, n).into_iter().zip(z.all("consensus/base")).collect()
-        }
+        z.warm(&[
+            ("dict/cigar_ptr", 0, usize::MAX),
+            ("dict/cigar_op", 0, usize::MAX),
+            ("index/read_ptr_coarse", 0, usize::MAX),
+        ]);
         let glen = *start.last().unwrap();
+        let graph = z.has("reads/n_extra");
+        let patches = Spots::open(glen, &z, ["consensus/position", "consensus/base", "index/patch_ptr"]);
+        let sites = if graph {
+            Spots::open(glen, &z, ["consensus/variable_position", "consensus/second_base", "index/site_ptr"])
+        } else {
+            Spots::none(glen)
+        };
         // an embedded genome is read when needed, and its chunks carry checksums; a separate one is checked here
-        let rf = if a["reference"] == "embedded" {
-            Genome::new(names, start.clone(), patches, z.clone())
+        let rf = if a["reference"] == "embedded" && fa.is_none() {
+            Genome::new(names, start.clone(), patches, sites, z.clone())
         } else {
             let r = Reference::fasta(fa.expect("store has an external reference: pass the FASTA"));
             let len = |c: &Value| c["length"].as_u64().unwrap() as usize;
@@ -751,7 +672,7 @@ impl Cohort {
                     names[t]
                 )
             }
-            Genome::loaded(r, patches)
+            Genome::loaded(r, patches, sites)
         };
         let window = a["window"].as_u64().unwrap() as usize;
         let mut win0 = vec![0];
@@ -764,38 +685,28 @@ impl Cohort {
         let co = z.u32s("dict/cigar_op", 0, z.rows("dict/cigar_op"));
         let cig = cp.windows(2).map(|w| co[w[0] as usize..w[1] as usize].to_vec()).collect();
         assert_eq!(a["reads_per_chunk"].as_u64(), Some(RC as u64), "store was written with another chunk size");
-        let graph = z.has("reads/n_extra");
-        let sites: Vec<u32> = if graph && z.has("consensus/variable_position") {
-            z.u32s("consensus/variable_position", 0, z.rows("consensus/variable_position"))
-        } else {
-            vec![]
-        };
         Cohort {
-            near: {
-                let n = glen / 4096 + 2;
-                (0..n).map(|i| sites.partition_point(|&p| (p as usize) < i * 4096) as u32).collect()
-            },
-            alt: if graph { z.all("consensus/second_base") } else { vec![] },
-            sites,
             graph,
             eqx: co.iter().any(|&x| matches!(x & 15, 7 | 8)),
             dist: a["pair_distance"].as_i64().unwrap_or(0),
-            rgs: strs(&a["headers"])
-                .iter()
-                .map(|h| {
-                    h.split("\tID:")
-                        .nth(1)
-                        .map_or(vec![], |x| x.split(['\t', '\n']).next().unwrap().bytes().chain([0]).collect())
-                })
-                .collect(),
+            rgs: if a["rg_ids"].is_array() {
+                let id =
+                    |x: String| if x.is_empty() { vec![] } else { x.into_bytes().into_iter().chain([0]).collect() };
+                strs(&a["rg_ids"]).into_iter().map(id).collect()
+            } else {
+                let id = |x: &str| x.split(['\t', '\n']).next().unwrap().bytes().chain([0]).collect();
+                strs(&a["headers"]).iter().map(|h| h.split("\tID:").nth(1).map_or(vec![], id)).collect()
+            },
             original: false,
             rl: a["read_length"].as_u64().map(|x| x as u16),
-            ptr: z.u64s("index/read_ptr", 0, ns * nw + 1),
-            rf,
+            ptr: Ptr::open(z.clone()).into(),
+            rf: rf.into(),
             ns,
             nw,
             window,
             cig,
+            only: (z.has("selection/windows"))
+                .then(|| z.u32s("selection/windows", 0, z.rows("selection/windows")).into_iter().collect()),
             sets: strs(&a["tag_sets"]).into_iter().map(|s| s.into_bytes()).collect(),
             pre: strs(&a["name_prefixes"]),
             samples: strs(&a["samples"]),
@@ -808,7 +719,7 @@ impl Cohort {
         &self.cig
     }
     pub fn cell(&self, w: usize, s: usize) -> (usize, usize) {
-        (self.ptr[w * self.ns + s] as usize, self.ptr[w * self.ns + s + 1] as usize)
+        (self.ptr.at(w * self.ns + s), self.ptr.at(w * self.ns + s + 1))
     }
     fn lens(&self, a: usize, b: usize) -> Vec<u16> {
         match self.rl {
@@ -821,9 +732,9 @@ impl Cohort {
     }
     /// One read by row number: the second half of a `content_id:row` address.
     pub fn read(&self, row: usize) -> (usize, Vec<u8>) {
-        let c = self.ptr.partition_point(|&x| x as usize <= row) - 1;
+        let c = self.ptr.cell(row);
         let (w, s) = (c / self.ns, c % self.ns);
-        (s, self.records(w, s).swap_remove(row - self.ptr[c] as usize))
+        (s, self.records(w, s).swap_remove(row - self.ptr.at(c)))
     }
     /// Positions, flags and distances to the later mate for reads a..b.
     pub fn place(&self, a: usize, b: usize) -> (Vec<i32>, Vec<u16>, Vec<u32>) {
@@ -832,11 +743,12 @@ impl Cohort {
             return Default::default();
         }
         if z.has("reads/flag") {
+            z.warm(&[("reads/pos", a, b), ("reads/flag", a, b), ("reads/mate_fwd", a, b)]);
             return (z.i32s("reads/pos", a, b), z.u16s("reads/flag", a, b), z.u32s("reads/mate_fwd", a, b));
         }
-        let c0 = self.ptr.partition_point(|&x| x as usize <= a) - 1;
-        let c1 = self.ptr.partition_point(|&x| (x as usize) < b);
-        let (lo, hi) = (self.ptr[c0] as usize, self.ptr[c1] as usize);
+        let c0 = self.ptr.cell(a);
+        let c1 = self.ptr.edge(b);
+        let (lo, hi) = (self.ptr.at(c0), self.ptr.at(c1));
         let cut = |p: Vec<i32>, f: Vec<u16>, m: Vec<u32>| {
             if lo == a && hi == b {
                 (p, f, m)
@@ -845,12 +757,23 @@ impl Cohort {
             }
         };
         if z.has("index/fragment_ptr") {
+            z.warm(&["index/fragment_ptr", "index/single_ptr", "index/order_ptr"].map(|n| (n, c0, c1 + 1)));
             let ptr = |n: &str| {
                 z.u64s(&format!("index/{n}_ptr"), c0, c1 + 1).into_iter().map(|x| x as usize).collect::<Vec<_>>()
             };
             let ((f, s), o) = rayon::join(|| (ptr("fragment"), ptr("single")), || ptr("order"));
             let e = |v: &Vec<usize>| (v[0], *v.last().unwrap());
             let ((f0, f1), (s0, s1), (o0, o1)) = (e(&f), e(&s), e(&o));
+            z.warm(&[
+                ("fragments/start", f0, f1),
+                ("fragments/insert", f0, f1),
+                ("fragments/second_first", f0, f1),
+                ("singles/pos", s0, s1),
+                ("singles/flag", s0, s1),
+                ("singles/mate_fwd", s0, s1),
+                ("order/row", o0, o1),
+                ("order/shift", o0, o1),
+            ]);
             let p = Place {
                 start: z.i32s("fragments/start", f0, f1),
                 insert: z.u16s("fragments/insert", f0, f1),
@@ -889,7 +812,7 @@ impl Cohort {
         let mut it = xf.into_iter().zip(xm);
         let (mut f, mut m) = (Vec::with_capacity(hi - lo), Vec::with_capacity(hi - lo));
         for c in c0..c1 {
-            let (x, y) = (self.ptr[c] as usize - lo, self.ptr[c + 1] as usize - lo);
+            let (x, y) = (self.ptr.at(c) - lo, self.ptr.at(c + 1) - lo);
             unpair(&pos[x..y], &code[x..y], &mut it, self.dist, &mut f, &mut m)
         }
         cut(pos, f, m)
@@ -916,15 +839,55 @@ impl Cohort {
             c.iter().filter(|&&x| matches!(x & 15, 1 | 4)).map(|&x| x as usize >> 4).sum()
         }
     }
+    /// First round of what `span` reads, so that a store behind a link answers in few round trips.
+    fn warm_span(&self, a: usize, b: usize) {
+        if self.z.far.is_none() || a >= b {
+            return;
+        }
+        let (e, c) = (a / RC * RC, a / RC);
+        let mut w = vec![("reads/cigar_id", e, b), ("reads/length", e, b), ("index/lit_ptr", c, c + 1)];
+        if self.graph {
+            let (c0, c1) = (self.ptr.cell(a), self.ptr.edge(b));
+            w.extend([("reads/n_extra", e, b), ("index/extra_ptr", c, c + 1), ("index/branch_ptr", c0, c1 + 1)])
+        } else {
+            w.extend([("reads/n_sub", e, b), ("index/sub_ptr", c, c + 1)])
+        }
+        if self.original {
+            w.extend([("corrections/count", e, b), ("index/fix_ptr", c, c + 1)])
+        }
+        self.z.warm(&w)
+    }
+    /// The genome and the variable sites under reads that start at row `a`.
+    fn warm_genome(&self, a: usize, pos: &[i32], cid: &[u32]) {
+        let mut r = vec![];
+        let mut c = self.ptr.cell(a);
+        let mut i = 0;
+        while i < pos.len() {
+            while self.ptr.at(c + 1) <= a + i {
+                c += 1
+            }
+            let n = (self.ptr.at(c + 1) - a).min(pos.len());
+            let w = c / self.ns;
+            if w + 1 < self.nw {
+                let g = self.rf.start[self.win0.partition_point(|&x| x <= w) - 1];
+                let end =
+                    (i..n).map(|j| pos[j] as usize + ref_span(&self.cig[cid[j] as usize]) as usize).max().unwrap();
+                r.push((g + pos[i].max(0) as usize, (g + end).min(self.rf.len())))
+            }
+            i = n
+        }
+        self.rf.warm(r.into_iter(), true)
+    }
     /// Position of read `a` in a ragged column: coarse pointer at its chunk edge plus the counts since then.
-    fn span(&self, a: usize, b: usize, pos: Vec<i32>) -> Span {
+    pub(crate) fn span(&self, a: usize, b: usize, pos: Vec<i32>) -> Span {
         let z = &self.z;
         let e = a / RC * RC;
+        self.warm_span(a, b);
         let (count, list) = if self.graph { ("reads/n_extra", "extra") } else { ("reads/n_sub", "sub") };
         let ns = z.u16s(count, e, b);
         let cid = z.u32s("reads/cigar_id", e, b);
         let len = self.lens(e, b);
-        let un = self.ptr[(self.nw - 1) * self.ns] as usize;
+        let un = self.ptr.at((self.nw - 1) * self.ns);
         let k = a - e;
         let s0 = z.u64s(&format!("index/{list}_ptr"), a / RC, a / RC + 1)[0] as usize
             + ns[..k].iter().map(|&x| x as usize).sum::<usize>();
@@ -932,6 +895,13 @@ impl Cohort {
         let lf = |r: std::ops::Range<usize>| -> usize { r.map(|i| self.lits(cid[i], len[i], e + i < un)).sum() };
         let l0 = z.u64s("index/lit_ptr", a / RC, a / RC + 1)[0] as usize + lf(0..k);
         let l1 = l0 + lf(k..b - e);
+        if z.far.is_some() {
+            let (off, base) = (format!("{list}/off"), format!("{list}/base"));
+            std::thread::scope(|t| {
+                t.spawn(|| z.warm(&[(&off, s0, s1), (&base, s0, s1), ("lit/base", l0, l1)]));
+                self.warm_genome(a, &pos, &cid[k..])
+            })
+        }
         let (nfix, foff, fbase, fqual) = if self.original && z.has("corrections/count") {
             let n = z.u16s("corrections/count", e, b);
             let f0 = z.u64s("index/fix_ptr", a / RC, a / RC + 1)[0] as usize
@@ -955,10 +925,10 @@ impl Cohort {
             off: z.u16s(&format!("{list}/off"), s0, s1),
             base: z.read(&format!("{list}/base"), s0, s1),
             branch: if self.graph && a < b {
-                let c0 = self.ptr.partition_point(|&x| x as usize <= a) - 1;
-                let c1 = self.ptr.partition_point(|&x| (x as usize) < b);
+                let c0 = self.ptr.cell(a);
+                let c1 = self.ptr.edge(b);
                 let p = z.u64s("index/branch_ptr", c0, c1 + 1);
-                let from = p[0] as usize + self.branches(self.ptr[c0] as usize, a);
+                let from = p[0] as usize + self.branches(self.ptr.at(c0), a);
                 z.read("branch/allele", from, *p.last().unwrap() as usize)
             } else {
                 vec![]
@@ -968,19 +938,6 @@ impl Cohort {
             cid: cid[k..].to_vec(),
             len: len[k..].to_vec(),
         }
-    }
-    /// Varying positions in genome range a..b, as indices into `sites`.
-    #[inline]
-    fn crossed(&self, a: usize, b: usize) -> std::ops::Range<usize> {
-        let mut i = self.near[a / 4096] as usize;
-        while i < self.sites.len() && (self.sites[i] as usize) < a {
-            i += 1
-        }
-        let from = i;
-        while i < self.sites.len() && (self.sites[i] as usize) < b {
-            i += 1
-        }
-        from..i
     }
     /// How many branch entries reads lo..a of one cell take.
     fn branches(&self, lo: usize, a: usize) -> usize {
@@ -997,7 +954,7 @@ impl Cohort {
                 let m = (x >> 4) as usize;
                 match x & 15 {
                     0 | 7 | 8 => {
-                        n += self.crossed(rp, (rp + m).min(end)).len();
+                        self.rf.sites.each(rp, (rp + m).min(end), |_, _| n += 1);
                         rp += m
                     }
                     2 | 3 => rp += m,
@@ -1007,8 +964,8 @@ impl Cohort {
         }
         n
     }
-    fn contig(&self, a: usize) -> i32 {
-        let c = self.ptr.partition_point(|&x| x as usize <= a) - 1;
+    pub(crate) fn contig(&self, a: usize) -> i32 {
+        let c = self.ptr.cell(a);
         let w = c / self.ns;
         if w == self.nw - 1 {
             -1
@@ -1016,8 +973,19 @@ impl Cohort {
             (self.win0.partition_point(|&x| x <= w) - 1) as i32
         }
     }
+    /// `contig` for many reads in order: the index is searched only when a cell ends.
+    fn contigs(&self) -> impl FnMut(usize) -> i32 + '_ {
+        let (mut from, mut to, mut t) = (0, 0, -1);
+        move |a| {
+            if a < from || a >= to {
+                let c = self.ptr.cell(a);
+                (from, to, t) = (self.ptr.at(c), self.ptr.at(c + 1), self.contig(a))
+            }
+            t
+        }
+    }
     /// Rebuild bases for reads a..b (codes 0..4, reference orientation). `f(i, bases)` per read.
-    fn bases(&self, sp: &Span, a: usize, mut f: impl FnMut(usize, &[u8])) {
+    pub(crate) fn bases(&self, sp: &Span, a: usize, mut f: impl FnMut(usize, &[u8])) {
         let (mut si, mut li, mut fi, mut bi) = (0, 0, 0, 0);
         let mut sq = vec![];
         let mut ce = 0usize;
@@ -1025,8 +993,8 @@ impl Cohort {
         for i in 0..sp.pos.len() {
             while a + i >= ce {
                 tid = self.contig(a + i);
-                let c = self.ptr.partition_point(|&x| x as usize <= a + i);
-                ce = self.ptr[c] as usize
+                let c = self.ptr.cell(a + i) + 1;
+                ce = self.ptr.at(c)
             }
             sq.clear();
             let c = &self.cig[sp.cid[i] as usize];
@@ -1046,12 +1014,12 @@ impl Cohort {
                             }
                             if self.graph {
                                 let q0 = sq.len() - n;
-                                for k in self.crossed(rp, (rp + n).min(end)) {
+                                self.rf.sites.each(rp, (rp + n).min(end), |p, alt| {
                                     if sp.branch[bi] == 1 {
-                                        sq[q0 + self.sites[k] as usize - rp] = self.alt[k]
+                                        sq[q0 + p - rp] = alt
                                     }
                                     bi += 1
-                                }
+                                })
                             }
                             rp += n
                         }
@@ -1132,7 +1100,12 @@ impl Cohort {
         o
     }
     fn fill_bases(&self, a: usize, b: usize, l: usize, o: &mut [u8]) {
-        let (p, fl, _) = self.place(a, b);
+        let (p, fl, _) = std::thread::scope(|t| {
+            if self.z.far.is_some() {
+                t.spawn(|| self.warm_span(a, b));
+            }
+            self.place(a, b)
+        });
         let sp = self.span(a, b, p);
         self.bases(&sp, a, |i, s| {
             let r = &mut o[i * l..i * l + s.len()];
@@ -1165,12 +1138,10 @@ impl Cohort {
             "AS" => {
                 let sp = self.span(a, b, self.place(a, b).0);
                 let mut v = vec![];
+                let mut contig = self.contigs();
                 self.bases(&sp, a, |i, s| {
                     if der[i] & D_AS != 0 {
-                        v.push((
-                            i,
-                            score(&self.rf, self.contig(a + i), sp.pos[i], &self.cig[sp.cid[i] as usize], s) as i32,
-                        ))
+                        v.push((i, score(&*self.rf, contig(a + i), sp.pos[i], &self.cig[sp.cid[i] as usize], s) as i32))
                     }
                 });
                 for (i, x) in v {
@@ -1185,10 +1156,11 @@ impl Cohort {
                 };
                 let sp = self.span(a, b, self.place(a, b).0);
                 let mut v = vec![];
+                let mut contig = self.contigs();
                 self.bases(&sp, a, |i, s| {
                     if der[i] & D_NM != 0 || fixed[i] > 0 && o[i] != i32::MIN {
                         let c = &self.cig[sp.cid[i] as usize];
-                        v.push((i, md_nm(&self.rf, self.contig(a + i), sp.pos[i], c, s).1 as i32))
+                        v.push((i, md_nm(&*self.rf, contig(a + i), sp.pos[i], c, s).1 as i32))
                     }
                 });
                 for (i, x) in v {
@@ -1196,9 +1168,9 @@ impl Cohort {
                 }
             }
             "MQ" => {
-                let c0 = self.ptr.partition_point(|&x| x as usize <= a) - 1;
-                let c1 = self.ptr.partition_point(|&x| (x as usize) < b);
-                let (lo, hi) = (self.ptr[c0] as usize, self.ptr[c1] as usize);
+                let c0 = self.ptr.cell(a);
+                let c1 = self.ptr.edge(b);
+                let (lo, hi) = (self.ptr.at(c0), self.ptr.at(c1));
                 let mf = self.place(lo, hi).2;
                 let mq = z.read("reads/mapq", lo, hi);
                 let mut mate = vec![usize::MAX; hi - lo];
@@ -1224,11 +1196,11 @@ impl Cohort {
     }
     /// Exact BAM records of samples s0..s1 in one window, decoded together.
     pub fn window_records(&self, w: usize, s0: usize, s1: usize) -> Vec<Vec<Vec<u8>>> {
-        let cut: Vec<usize> = (s0..=s1).map(|s| self.ptr[w * self.ns + s] as usize).collect();
+        let cut: Vec<usize> = (s0..=s1).map(|s| self.ptr.at(w * self.ns + s)).collect();
         let mut r = self.rows(w, cut[0], *cut.last().unwrap()).into_iter();
         cut.windows(2).map(|c| r.by_ref().take(c[1] - c[0]).collect()).collect()
     }
-    fn rows(&self, w: usize, a: usize, b: usize) -> Vec<Vec<u8>> {
+    pub(crate) fn rows(&self, w: usize, a: usize, b: usize) -> Vec<Vec<u8>> {
         if a == b {
             return vec![];
         }
@@ -1237,11 +1209,20 @@ impl Cohort {
         let e = a / RC * RC;
         let k = a - e;
         let tid = if w == self.nw - 1 { -1 } else { (self.win0.partition_point(|&x| x <= w) - 1) as i32 };
+        z.warm(&[
+            ("reads/mapq", a, b),
+            ("reads/tag_set", e, b),
+            ("reads/derived", e, b),
+            ("reads/qual", a, b),
+            ("corrections/count", a, b),
+            ("index/template_ptr", e / RC, e / RC + 1),
+            ("index/mate_ptr", e / RC, e / RC + 1),
+        ]);
         let mapq = z.read("reads/mapq", a, b);
         let set = z.u16s("reads/tag_set", a, b);
         let der = z.read("reads/derived", e, b);
-        let ec = self.ptr.partition_point(|&x| x as usize <= e) - 1;
-        let cs = self.ptr[ec] as usize;
+        let ec = self.ptr.cell(e);
+        let cs = self.ptr.at(ec);
         let (pall, fl, mall) = self.place(cs, b);
         let fl = &fl[a - cs..];
         let sp = self.span(a, b, pall[a - cs..].to_vec());
@@ -1372,18 +1353,18 @@ impl Cohort {
             self.bases(&sp, a, |i, sq| {
                 let c = &self.cig[sp.cid[i] as usize];
                 if nfix[i] > 0 && c.iter().any(|&x| matches!(x & 15, 7 | 8)) {
-                    ops.insert(i, renew_ops(&self.rf, tid, sp.pos[i], c, sq));
+                    ops.insert(i, renew_ops(&*self.rf, tid, sp.pos[i], c, sq));
                 }
             })
         }
         let cg_of = |i: usize| -> &Vec<u32> { ops.get(&i).unwrap_or(&self.cig[sp.cid[i] as usize]) };
-        let c0 = self.ptr.partition_point(|&x| x as usize <= a) - 1;
+        let c0 = self.ptr.cell(a);
         let mut rc0 = c0;
         let mut mi = 0;
         let mut fi = 0;
         let mut out = Vec::with_capacity(n);
         self.bases(&sp, a, |i, sq| {
-            while self.ptr[rc0 + 1] as usize <= a + i {
+            while self.ptr.at(rc0 + 1) <= a + i {
                 rc0 += 1
             }
             let rg = &self.rgs[rc0 % self.ns];
@@ -1430,12 +1411,12 @@ impl Cohort {
                 };
                 match &nm[..] {
                     "MD" if t[2] == b'Z' && (d & D_MD != 0 || nfix[i] > 0) => {
-                        let x = mdnm.get_or_insert_with(|| md_nm(&self.rf, tid, sp.pos[i], cg, sq));
+                        let x = mdnm.get_or_insert_with(|| md_nm(&*self.rf, tid, sp.pos[i], cg, sq));
                         tg.extend(&x.0);
                         tg.push(0)
                     }
                     "NM" if isint(t[2]) && (d & D_NM != 0 || nfix[i] > 0) => {
-                        let x = mdnm.get_or_insert_with(|| md_nm(&self.rf, tid, sp.pos[i], cg, sq));
+                        let x = mdnm.get_or_insert_with(|| md_nm(&*self.rf, tid, sp.pos[i], cg, sq));
                         int(x.1 as i64)
                     }
                     "MC" if d & D_MC != 0 => {
@@ -1443,7 +1424,7 @@ impl Cohort {
                         tg.push(0)
                     }
                     "RG" if d & D_RG != 0 => tg.extend(rg),
-                    "AS" if d & D_AS != 0 => int(score(&self.rf, tid, sp.pos[i], cg, sq)),
+                    "AS" if d & D_AS != 0 => int(score(&*self.rf, tid, sp.pos[i], cg, sq)),
                     "MQ" if d & D_MQ != 0 => int(mapq[j.unwrap()] as i64),
                     _ => {
                         if let Some(v) = ic.get(&nm) {
@@ -1467,9 +1448,15 @@ impl Cohort {
         out
     }
     pub fn header(&self, s: usize) -> (String, Vec<(String, u32)>) {
-        let a = &self.z.meta["attributes"]["seqzarr"];
+        let z = &self.z;
+        let text = if z.has("headers/text") {
+            let p = z.u64s("headers/ptr", s, s + 2);
+            String::from_utf8(z.read("headers/text", p[0] as usize, p[1] as usize)).unwrap()
+        } else {
+            z.meta["attributes"]["seqzarr"]["headers"][s].as_str().unwrap().into()
+        };
         (
-            a["headers"][s].as_str().unwrap().into(),
+            text,
             (0..self.rf.names.len())
                 .map(|t| (self.rf.names[t].clone(), (self.rf.start[t + 1] - self.rf.start[t]) as u32))
                 .collect(),

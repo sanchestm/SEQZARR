@@ -12,9 +12,12 @@ def _run(*args):
 
 def main():
     """The `seqzarr` command."""
+    from .remote import pack
     try:
+        if sys.argv[1:2] == ["pack"] and len(sys.argv) == 4:
+            sys.exit(pack(*sys.argv[2:]))
         sys.exit(_core.run(sys.argv[1:]))
-    except RuntimeError as e:
+    except (RuntimeError, ValueError, OSError) as e:
         sys.exit(f"error: {e}")
 
 
@@ -51,10 +54,15 @@ def convert(store, reference, bams, *, mode="default", profile="fast", qual=None
 
 
 def ingest(store, reference, fastqs, *, mode="default", profile="fast", qual=None, correct=None, undo_log=True,
-           window=None, read_length=None):
-    """Place paired FASTQ files on the genome and store them. fastqs: {sample: (R1, R2)}."""
+           window=None, read_length=None, temp=None, sort_mb=512):
+    """Place paired FASTQ files on the genome and store them. fastqs: {sample: (R1, R2)}.
+
+    Reads wait on disk, sorted and compressed, until all samples are placed: in the folder `temp`, or else next to the store.
+    sort_mb: memory for sorting them.
+    """
     a = [x for name, (r1, r2) in fastqs.items() for x in (name, r1, r2)]
-    _run("ingest", store, reference, *a, *_options(mode, profile, qual, correct, undo_log, False, True, window, read_length))
+    _run("ingest", store, reference, *a, *_options(mode, profile, qual, correct, undo_log, False, True, window, read_length),
+         f"--sort-mb={sort_mb}", *([f"--temp={os.fspath(temp)}"] if temp else []))
 
 
 def export(store, out, sample=None, *, reference=None, original=False):

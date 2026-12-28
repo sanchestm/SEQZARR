@@ -22,53 +22,122 @@ impl Cohort {
     pub fn max_span(&self) -> usize {
         self.cigars().iter().map(|c| ref_span(c)).max().unwrap_or(0) as usize
     }
-    /// Reads of `samples` (sorted) on contig `tid` that start in a..b, or with `overlap` that cover any base of a..b.
-    pub fn find_rows(&self, tid: usize, a: usize, b: usize, samples: &[usize], overlap: bool) -> Vec<Rows> {
-        let len = self.rf.start[tid + 1] - self.rf.start[tid];
-        let b = b.min(len);
-        if a >= b || samples.is_empty() {
-            return vec![];
+    /// First and last cell of rows x..y.
+    fn cells(&self, x: usize, y: usize) -> (usize, usize) {
+        let first = if x == 0 { 0 } else { self.ptr.cell(x) };
+        let last = if y >= self.n_reads() { self.nw * self.ns } else { self.ptr.edge(y) };
+        (first, last - 1)
+    }
+    pub fn n_reads(&self) -> usize {
+        self.z.rows("reads/mapq")
+    }
+    /// Contigs that have reads among the given rows.
+    pub fn contigs_of_rows(&self, within: &[Rows]) -> Vec<usize> {
+        let mut o = vec![];
+        for &(x, y) in within.iter().filter(|r| r.0 < r.1) {
+            let (c0, c1) = self.cells(x, y);
+            for t in 0..self.rf.names.len() {
+                let (a, b) = ((self.win0[t] * self.ns).max(c0), (self.win0[t + 1] * self.ns).min(c1 + 1));
+                if a < b && self.ptr.at(a).max(x) < self.ptr.at(b).min(y) {
+                    o.push(t)
+                }
+            }
         }
-        let from = if overlap { a.saturating_sub(self.max_span()) } else { a };
-        let (w0, w1) = (from / self.window, (b - 1) / self.window);
+        o.sort_unstable();
+        o.dedup();
+        o
+    }
+    /// Rows of `samples` (sorted) on `contigs` (sorted; the number after the last contig stands for reads without a
+    /// position). With `pos`, reads that start in a..b, or with `overlap` that cover any base of it. Looks only at cells
+    /// that `within` (sorted) touches, so narrowing a selection reads nothing outside it.
+    pub fn select(
+        &self,
+        contigs: &[usize],
+        pos: Option<Rows>,
+        samples: &[usize],
+        overlap: bool,
+        within: &[Rows],
+    ) -> Vec<Rows> {
+        let (ns, nc) = (self.ns, self.rf.names.len());
         let runs = runs(samples);
-        let parts: Vec<Vec<Rows>> = (w0..=w1)
-            .into_par_iter()
-            .map(|w| {
-                let g = self.win0[tid] + w;
+        let all = runs == [(0, ns)];
+        // stretches of windows, and the contig positions to compare with where a window is cut
+        let mut windows: Vec<(usize, usize, Option<Rows>)> = vec![];
+        for &t in contigs {
+            if t == nc {
+                windows.push((self.nw - 1, self.nw, None));
+                continue;
+            }
+            let (first, len) = (self.win0[t], self.rf.start[t + 1] - self.rf.start[t]);
+            let Some((a, b)) = pos else {
+                windows.push((first, self.win0[t + 1], None));
+                continue;
+            };
+            let b = b.min(len);
+            if a >= b {
+                continue;
+            }
+            let from = if overlap { a.saturating_sub(self.max_span()) } else { a };
+            for w in from / self.window..=(b - 1) / self.window {
                 let whole = a <= w * self.window && ((w + 1) * self.window).min(len) <= b;
-                let mut o = vec![];
-                for &(s0, s1) in &runs {
-                    if whole {
-                        o.push((self.cell(g, s0).0, self.cell(g, s1 - 1).1));
-                        continue;
+                match windows.last_mut() {
+                    Some(l) if whole && l.2.is_none() && l.1 == first + w => l.1 += 1,
+                    _ => windows.push((first + w, first + w + 1, if whole { None } else { Some((a, b)) })),
+                }
+            }
+        }
+        // groups of neighbouring cells, each with the rows to stay inside
+        let mut groups: Vec<(usize, usize, Rows, Option<Rows>)> = vec![];
+        let within: Vec<(Rows, (usize, usize))> =
+            within.iter().filter(|r| r.0 < r.1).map(|&r| (r, self.cells(r.0, r.1))).collect();
+        for &(w0, w1, cut) in &windows {
+            for &(r, (c0, c1)) in &within {
+                let mut add = |a: usize, b: usize| {
+                    if a.max(c0) < b.min(c1 + 1) {
+                        groups.push((a.max(c0), b.min(c1 + 1), r, cut))
                     }
-                    // neighbouring samples share chunks, so decode the whole run once
-                    let (x0, y0) = (self.cell(g, s0).0, self.cell(g, s1 - 1).1);
-                    if x0 == y0 {
-                        continue;
-                    }
-                    let all = self.place(x0, y0).0;
-                    let id = if overlap { self.z.u32s("reads/cigar_id", x0, y0) } else { vec![] };
-                    for s in s0..s1 {
-                        let (x, y) = self.cell(g, s);
-                        let pos = &all[x - x0..y - x0];
-                        let hi = pos.partition_point(|&p| (p as usize) < b);
-                        if !overlap {
-                            o.push((x + pos.partition_point(|&p| (p as usize) < a), x + hi));
-                            continue;
-                        }
-                        for i in 0..hi {
-                            let c = &self.cigars()[id[x - x0 + i] as usize];
-                            if pos[i] as usize + (ref_span(c) as usize).max(1) > a {
-                                o.push((x + i, x + i + 1))
-                            }
-                        }
+                };
+                if all {
+                    add(w0 * ns, w1 * ns);
+                    continue;
+                }
+                for w in w0.max(c0 / ns)..w1.min(c1 / ns + 1) {
+                    runs.iter().for_each(|&(s0, s1)| add(w * ns + s0, w * ns + s1))
+                }
+            }
+        }
+        self.ptr.warm(groups.iter().flat_map(|g| [g.0, g.1]));
+        let one = |&(c0, c1, r, cut): &(usize, usize, Rows, Option<Rows>)| {
+            let (x0, y0) = (self.ptr.at(c0).max(r.0), self.ptr.at(c1).min(r.1));
+            let Some((a, b)) = cut else { return vec![(x0, y0)] };
+            if x0 >= y0 {
+                return vec![];
+            }
+            // neighbouring samples share chunks, so decode the whole run once
+            let all = self.place(x0, y0).0;
+            let id = if overlap { self.z.u32s("reads/cigar_id", x0, y0) } else { vec![] };
+            let mut o = vec![];
+            for c in c0..c1 {
+                let (x, y) = (self.ptr.at(c).max(x0), self.ptr.at(c + 1).min(y0));
+                if x >= y {
+                    continue;
+                }
+                let pos = &all[x - x0..y - x0];
+                let hi = pos.partition_point(|&p| (p as usize) < b);
+                if !overlap {
+                    o.push((x + pos.partition_point(|&p| (p as usize) < a), x + hi));
+                    continue;
+                }
+                for i in 0..hi {
+                    let c = &self.cigars()[id[x - x0 + i] as usize];
+                    if pos[i] as usize + (ref_span(c) as usize).max(1) > a {
+                        o.push((x + i, x + i + 1))
                     }
                 }
-                o
-            })
-            .collect();
+            }
+            o
+        };
+        let parts: Vec<Vec<Rows>> = groups.par_iter().map(one).collect();
         let mut o: Vec<Rows> = vec![];
         for (x, y) in parts.into_iter().flatten().filter(|r| r.0 < r.1) {
             match o.last_mut() {

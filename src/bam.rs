@@ -209,7 +209,7 @@ pub fn tags(mut t: &[u8]) -> Vec<([u8; 3], &[u8])> {
 
 /// Coordinate-sorted BAM read one block at a time, so memory does not grow with file size.
 pub struct Stream {
-    f: std::io::BufReader<std::fs::File>,
+    f: Box<dyn std::io::Read + Send>,
     z: libdeflater::Decompressor,
     buf: Vec<u8>,
     at: usize,
@@ -221,10 +221,17 @@ pub struct Stream {
 }
 impl Stream {
     pub fn open(p: &Path) -> Self {
-        let f = std::fs::File::open(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-        let bytes = f.metadata().unwrap().len();
+        let link = p.to_string_lossy();
+        let (f, bytes): (Box<dyn std::io::Read + Send>, u64) = if crate::remote::is_link(&link) {
+            let (t, n) = crate::remote::Tail::open(&link).unwrap_or_else(|e| panic!("{e}"));
+            (Box::new(std::io::BufReader::with_capacity(1 << 18, t)), n)
+        } else {
+            let f = std::fs::File::open(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            let n = f.metadata().unwrap().len();
+            (Box::new(std::io::BufReader::with_capacity(1 << 18, f)), n)
+        };
         let mut s = Stream {
-            f: std::io::BufReader::with_capacity(1 << 18, f),
+            f,
             z: libdeflater::Decompressor::new(),
             buf: vec![],
             at: 0,

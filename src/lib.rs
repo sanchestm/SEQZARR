@@ -8,11 +8,14 @@ pub mod convert;
 pub mod counts;
 pub mod detect;
 pub mod genome;
+pub mod ingest;
 pub mod map;
 #[cfg(feature = "python")]
 mod py;
 pub mod query;
 pub mod rans;
 pub mod rc;
+pub mod remote;
+pub mod selection;
 pub mod store;
 pub mod zarr;

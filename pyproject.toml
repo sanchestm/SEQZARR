@@ -20,8 +20,13 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
 
+[project.urls]
+Repository = "https://github.com/sanchestm/SEQZARR"
+Changelog = "https://github.com/sanchestm/SEQZARR/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
-test = ["pytest", "pysam", "dask", "netCDF4"]
+remote = ["botocore"]
+test = ["pytest", "pysam", "dask", "netCDF4", "boto3", "moto[server]"]
 
 [project.scripts]
 seqzarr = "seqzarr.api:main"

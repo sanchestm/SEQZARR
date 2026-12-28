@@ -1,11 +1,50 @@
 //! Read placement on a 2-bit genome: syncmer lookup, then XOR + POPCNT. No suffix array, no dynamic programming.
 //! Handles mismatches and one gap per read. Reads it cannot place are returned unplaced, never guessed.
 use crate::store::Reference;
+use rayon::prelude::*;
 pub const K: usize = 21;
 const S: usize = 11;
 const W: usize = K - S + 1;
 const CAP: usize = 200;
-const TB: u32 = 22;
+const TB: u32 = 23;
+/// Longest genome whose positions fit in an index entry, 4.29 Gb. Positions in the store are 32-bit as well.
+const MAX: usize = 1 << 32;
+/// Bases per parallel piece of the index build.
+const PIECE: usize = 1 << 18;
+/// An index entry: 31 hash bits below the TB that pick the bucket, 32 position bits, 1 strand bit. The hash bits are on
+/// top, so a sorted bucket is searched by them.
+#[inline(always)]
+fn entry(h: u64, p: usize, fw: bool) -> u64 {
+    tag(h) << 33 | (p as u64) << 1 | fw as u64
+}
+#[inline(always)]
+fn tag(h: u64) -> u64 {
+    h << TB >> 33
+}
+#[inline(always)]
+fn bucket(h: u64) -> usize {
+    (h >> (64 - TB)) as usize
+}
+/// The syncmers of a whole genome in order, as (bucket, entry). Pieces overlap by K - 1 bases, so each k-mer is seen
+/// once, and only a few pieces are in memory at a time.
+fn genome_syncmers(s: &[u8], mut f: impl FnMut(usize, u64)) {
+    let starts: Vec<usize> = (0..s.len()).step_by(PIECE).collect();
+    for group in starts.chunks(8 * rayon::current_num_threads()) {
+        let found: Vec<Vec<(u32, u64)>> = group
+            .par_iter()
+            .map(|&a| {
+                let mut v = Vec::with_capacity(PIECE / 4);
+                syncmers(&s[a..(a + PIECE + K - 1).min(s.len())], |p, h, fw| {
+                    v.push((bucket(h) as u32, entry(h, a + p, fw)))
+                });
+                v
+            })
+            .collect();
+        for (b, e) in found.into_iter().flatten() {
+            f(b as usize, e)
+        }
+    }
+}
 #[inline(always)]
 fn mix(x: u64) -> u64 {
     let mut z = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -81,7 +120,7 @@ fn diff(a: u64, b: u64) -> u64 {
 }
 pub struct Index {
     off: Vec<u32>,
-    ent: Vec<(u32, u32)>,
+    ent: Vec<u64>,
     pub g: Vec<u64>,
     len: usize,
     pub starts: Vec<usize>,
@@ -89,6 +128,7 @@ pub struct Index {
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
     pub pos: usize,
+    pub contig: u32,
     pub rev: bool,
     pub mm: u32,
     pub cut: u16,
@@ -103,35 +143,45 @@ struct Q {
 }
 impl Index {
     pub fn new(rf: &Reference) -> Self {
-        let mut v: Vec<(u64, u32)> = vec![];
-        syncmers(&rf.seq, |p, h, fw| v.push((h, (p as u32) << 1 | fw as u32)));
-        assert!(rf.seq.len() < 1 << 31, "prototype index covers genomes under 2.1 Gb");
-        v.sort_unstable();
+        assert!(rf.seq.len() <= MAX, "FASTQ import covers genomes up to 4.29 Gb, this one has {} bases", rf.seq.len());
+        // Count, then write each entry straight into its bucket: the genome is read twice, but there is no second copy.
         let mut off = vec![0u32; (1 << TB) + 1];
-        for x in &v {
-            off[(x.0 >> (64 - TB)) as usize + 1] += 1
-        }
+        genome_syncmers(&rf.seq, |b, _| off[b + 1] += 1);
         for i in 0..1 << TB {
             off[i + 1] += off[i]
         }
-        Index {
-            off,
-            ent: v.iter().map(|x| ((x.0 >> (32 - TB)) as u32, x.1)).collect(),
-            g: pack(&rf.seq),
-            len: rf.seq.len(),
-            starts: rf.start.clone(),
+        let mut ent = vec![0u64; off[1 << TB] as usize];
+        // off[b] moves from the start of bucket b to its end, which is the start of the next one
+        genome_syncmers(&rf.seq, |b, e| {
+            ent[off[b] as usize] = e;
+            off[b] += 1
+        });
+        off.copy_within(0..1 << TB, 1);
+        off[0] = 0;
+        let mut rest = &mut ent[..];
+        let mut parts = vec![];
+        for o in off.windows(1025).step_by(1024) {
+            let (now, later) = rest.split_at_mut((o[1024] - o[0]) as usize);
+            parts.push((o, now));
+            rest = later
         }
+        parts.into_par_iter().for_each(|(o, part)| {
+            for w in o.windows(2) {
+                part[(w[0] - o[0]) as usize..(w[1] - o[0]) as usize].sort_unstable()
+            }
+        });
+        Index { off, ent, g: pack(&rf.seq), len: rf.seq.len(), starts: rf.start.clone() }
     }
     pub fn bytes(&self) -> usize {
         self.off.len() * 4 + self.ent.len() * 8 + self.g.len() * 8
     }
     #[inline(always)]
-    fn get(&self, h: u64) -> &[(u32, u32)] {
-        let b = (h >> (64 - TB)) as usize;
+    fn get(&self, h: u64) -> &[u64] {
+        let b = bucket(h);
         let e = &self.ent[self.off[b] as usize..self.off[b + 1] as usize];
-        let k = (h >> (32 - TB)) as u32;
-        let a = e.partition_point(|x| x.0 < k);
-        let n = e[a..].iter().take_while(|x| x.0 == k).count();
+        let k = tag(h);
+        let a = e.partition_point(|x| x >> 33 < k);
+        let n = e[a..].iter().take_while(|&x| x >> 33 == k).count();
         &e[a..a + n]
     }
     fn ham(&self, q: &[u64], l: usize, p: usize, max: u32) -> u32 {
@@ -150,8 +200,14 @@ impl Index {
         }
         n
     }
-    /// Best split between two diagonals: bases before `cut` on p1, the rest shifted by the gap.
-    fn split(&self, q: &[u64], l: usize, p1: usize, p2: usize) -> (u32, u16) {
+    /// The contig that holds all of `span` bases from genome offset p. None when they cross its end.
+    fn contig(&self, p: usize, span: usize) -> Option<u32> {
+        let t = self.starts.partition_point(|&a| a <= p) - 1;
+        (p + span <= *self.starts.get(t + 1)?).then_some(t as u32)
+    }
+    /// Best split between two diagonals: bases before `cut` on p1, the rest shifted by the gap. None when the read is too
+    /// short to have a base on both sides of an insertion.
+    fn split(&self, q: &[u64], l: usize, p1: usize, p2: usize) -> Option<(u32, u16)> {
         let ins = p1.saturating_sub(p2);
         let mis = |p: usize, i: usize| (diff(q[i / 32] >> (2 * (i % 32)) & 3, word(&self.g, p + i) & 3) != 0) as u32;
         let mut suf = vec![0u32; l + 1];
@@ -159,12 +215,12 @@ impl Index {
             suf[i] = suf[i + 1] + mis(p2, i)
         }
         let mut pre = 0;
-        let mut b = (u32::MAX, 0u16);
-        for c in 1..l - ins {
+        let mut b = None;
+        for c in 1..l.saturating_sub(ins) {
             pre += mis(p1, c - 1);
             let t = pre + suf[c + ins];
-            if t < b.0 {
-                b = (t, c as u16)
+            if b.is_none_or(|(m, _)| t < m) {
+                b = Some((t, c as u16))
             }
         }
         b
@@ -182,11 +238,11 @@ impl Index {
                 skip += 1
             } else {
                 used += !e.is_empty() as u32;
-                for &(_, x) in e {
+                for &x in e {
                     let same = (x & 1 == 1) == fw;
-                    let g = (x >> 1) as i64;
+                    let g = (x >> 1) as u32 as i64;
                     let d = if same { g - p as i64 } else { g - (l - K - p) as i64 };
-                    if d >= 0 && d as usize + l + 40 < self.len {
+                    if d >= 0 && d as usize + l <= self.len {
                         tmp.push(((d as u64) << 1 | !same as u64, 1))
                     }
                 }
@@ -209,8 +265,11 @@ impl Index {
         for &(_, x) in v.iter().take(40) {
             let (p, rev) = ((x >> 1) as usize, x & 1 == 1);
             let m = self.ham(if rev { &q.r } else { &q.f }, l, p, lim);
-            if m <= lim {
-                out.push(Hit { pos: p, rev, mm: m, cut: 0, gap: 0, mapq: 0 });
+            if m > lim {
+                continue;
+            }
+            if let Some(contig) = self.contig(p, l) {
+                out.push(Hit { pos: p, contig, rev, mm: m, cut: 0, gap: 0, mapq: 0 });
                 lim = lim.min(m + 6)
             }
         }
@@ -227,11 +286,14 @@ impl Index {
                         continue;
                     }
                     let rev = x & 1 == 1;
-                    let (m, c) = self.split(if rev { &q.r } else { &q.f }, l, p1, p2);
+                    let Some((m, c)) = self.split(if rev { &q.r } else { &q.f }, l, p1, p2) else { continue };
                     let cost = m + 3;
-                    if cost <= lim {
+                    if cost > lim {
+                        continue;
+                    }
+                    if let Some(contig) = self.contig(p1, (l as i64 + g) as usize) {
                         lim = cost + 6;
-                        out.push(Hit { pos: p1, rev, mm: cost, cut: c, gap: g as i16, mapq: 0 })
+                        out.push(Hit { pos: p1, contig, rev, mm: cost, cut: c, gap: g as i16, mapq: 0 })
                     }
                 }
             }
@@ -240,7 +302,7 @@ impl Index {
         out.dedup_by_key(|h| (h.pos, h.rev));
         q
     }
-    /// Place a pair; a mate that fails on its own is searched for within 1 kb of the other.
+    /// Place a pair on one contig; a mate that fails on its own is searched for within 1 kb of the other.
     pub fn pair(&self, a: &[u8], b: &[u8]) -> [Option<Hit>; 2] {
         let (mut x, mut y, mut t) = (vec![], vec![], vec![]);
         let qa = self.cand(a, &mut x, &mut t);
@@ -249,24 +311,23 @@ impl Index {
             let (lo, hi) =
                 if o.rev { (o.pos.saturating_sub(1000), o.pos + 50) } else { (o.pos.saturating_sub(50), o.pos + 1000) };
             let w = if o.rev { &q.f } else { &q.r };
-            let mut b = (q.l as u32 / 5, 0);
-            for p in lo..hi.min(self.len - q.l - 40) {
+            let (first, end) = (self.starts[o.contig as usize], self.starts[o.contig as usize + 1]);
+            let mut max = q.l as u32 / 5;
+            let mut b = None;
+            for p in lo.max(first)..hi.min((end + 1).saturating_sub(q.l)) {
                 if diff(w[0], word(&self.g, p)).count_ones() > 10 {
                     continue;
                 }
-                let m = self.ham(w, q.l, p, b.0);
-                if m < b.0 {
-                    b = (m, p)
+                let m = self.ham(w, q.l, p, max);
+                if m < max {
+                    max = m;
+                    b = Some(p)
                 }
             }
-            if b.1 > 0 {
-                Some(Hit { pos: b.1, rev: !o.rev, mm: b.0, cut: 0, gap: 0, mapq: 0 })
-            } else {
-                None
-            }
+            b.map(|pos| Hit { pos, contig: o.contig, rev: !o.rev, mm: max, cut: 0, gap: 0, mapq: 0 })
         };
         let ok = |p: &Hit, q: &Hit| {
-            p.rev != q.rev && {
+            p.contig == q.contig && p.rev != q.rev && {
                 let (f, r) = if p.rev { (q.pos, p.pos) } else { (p.pos, q.pos) };
                 r + 50 > f && r < f + 1000
             }
@@ -340,5 +401,148 @@ impl Index {
             })
         };
         [one(&x, qa.amb), one(&y, qb.amb)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Random bases 0..3.
+    fn bases(n: usize, mut x: u64) -> Vec<u8> {
+        let mut next = || {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            mix(x)
+        };
+        (0..n).map(|_| (next() >> 62) as u8).collect()
+    }
+    fn genome(seq: Vec<u8>) -> Reference {
+        Reference { names: vec!["chr1".into()], start: vec![0, seq.len()], seq, code: vec![] }
+    }
+    fn mate(s: &[u8]) -> Vec<u8> {
+        s.iter().rev().map(|&b| if b < 4 { 3 - b } else { 4 }).collect()
+    }
+    /// Pairs of 100 bases taken at `at`, 300 bases apart, must come back at the same place.
+    fn places(ix: &Index, seq: &[u8], at: impl Iterator<Item = usize>) {
+        for p in at {
+            let (a, b) = (seq[p..p + 100].to_vec(), mate(&seq[p + 200..p + 300]));
+            let [x, y] = ix.pair(&a, &b).map(|h| h.expect("placed"));
+            assert_eq!((x.pos, x.rev, x.mm, x.mapq), (p, false, 0, 60));
+            assert_eq!((y.pos, y.rev, y.mm, y.mapq), (p + 200, true, 0, 60));
+            let [y, x] = ix.pair(&b, &a).map(|h| h.expect("placed"));
+            assert_eq!((x.pos, x.rev, y.pos, y.rev), (p, false, p + 200, true));
+        }
+    }
+    #[test]
+    fn entries_hold_every_position() {
+        for h in [0, 1, 0x0123_4567_89AB_CDEF, u64::MAX] {
+            for p in [0, 1, (1 << 31) - 1, 1 << 31, 2_650_000_000, MAX - 1] {
+                for fw in [false, true] {
+                    let e = entry(h, p, fw);
+                    assert_eq!((e >> 33, (e >> 1) as u32 as usize, e & 1 == 1), (tag(h), p, fw));
+                }
+            }
+            // bucket and tag together are the top 54 bits of the hash
+            assert_eq!((bucket(h) as u64) << 31 | tag(h), h >> 10);
+        }
+    }
+    #[test]
+    fn pieces_find_the_syncmers_of_the_whole_genome() {
+        let mut s = bases(3 * PIECE + 1234, 1);
+        s[PIECE - 5..PIECE + 3].fill(4); // an N run across one border
+        s[2 * PIECE + 7] = 4;
+        for len in [0, 1, K - 1, K, PIECE, PIECE + 1, PIECE + K, s.len()] {
+            let (mut whole, mut pieces) = (vec![], vec![]);
+            syncmers(&s[..len], |p, h, fw| whole.push((bucket(h), entry(h, p, fw))));
+            genome_syncmers(&s[..len], |b, e| pieces.push((b, e)));
+            assert_eq!(whole, pieces, "{len} bases");
+        }
+    }
+    #[test]
+    fn every_syncmer_can_be_looked_up() {
+        let mut s = bases(400_000, 2);
+        s.extend_from_within(1000..60_000); // a repeat, so that some have two places
+        let ix = Index::new(&genome(s.clone()));
+        let mut n = 0;
+        syncmers(&s, |p, h, fw| {
+            n += 1;
+            let e = ix.get(h);
+            assert!(e.contains(&entry(h, p, fw)) && e.is_sorted() && e.iter().all(|x| x >> 33 == tag(h)))
+        });
+        assert_eq!(n, ix.ent.len());
+    }
+    #[test]
+    fn pairs_are_placed() {
+        let s = bases(700_000, 3);
+        let ix = Index::new(&genome(s.clone()));
+        places(&ix, &s, (50..s.len() - 400).step_by(7919));
+        assert!(ix.pair(&bases(100, 4), &bases(100, 5)).iter().all(|h| h.is_none()))
+    }
+    /// A short read whose first 21 bases occur again `gap` bases further on has no room for a gap that long.
+    #[test]
+    fn short_reads_in_repeats() {
+        let gap = 30;
+        let mut placed = 0;
+        for i in 0..100 {
+            let unit = bases(K, 100 + i);
+            let mut s = [bases(3000, 200 + i), unit.clone(), bases(gap - K, 300 + i)].concat();
+            s.extend([unit.clone(), bases(3000, 400 + i)].concat());
+            let ix = Index::new(&genome(s.clone()));
+            for l in K..=40 {
+                let read = [unit.clone(), bases(l - K, 500 + i)].concat();
+                let [a, b] = ix.pair(&read, &mate(&s[3200..3300]));
+                assert_eq!(b.map(|h| h.pos), Some(3200));
+                if let Some(h) = a {
+                    let (cut, ins) = (h.cut as usize, (-h.gap).max(0) as usize);
+                    assert!(h.gap == 0 || cut > 0 && cut + ins < l, "{l} bases: {h:?}");
+                    placed += 1
+                }
+            }
+        }
+        assert!(placed > 0)
+    }
+    #[test]
+    fn pairs_at_the_ends_of_contigs() {
+        let s = bases(200_000, 6);
+        let mut rf = genome(s.clone());
+        rf.names = ["a", "b", "c"].map(String::from).into();
+        rf.start = vec![0, 90_000, 90_120, s.len()];
+        let ix = Index::new(&rf);
+        for (t, w) in rf.start.windows(2).enumerate().filter(|x| x.0 != 1) {
+            for p in [w[0], w[0] + 1, w[1] - 301, w[1] - 300] {
+                places(&ix, &s, [p].into_iter());
+                // ten differences leave no 21-mer to look up, so this read is found through its mate
+                for from in [p, p + 200] {
+                    let (mut a, b) = (s[from..from + 100].to_vec(), &s[2 * p + 200 - from..2 * p + 300 - from]);
+                    (5..100).step_by(10).for_each(|i| a[i] = (a[i] + 1) & 3);
+                    let [x, y] = if from == p { ix.pair(&a, &mate(b)) } else { ix.pair(&mate(&a), b) };
+                    let (x, y) = (x.expect("rescued"), y.expect("placed"));
+                    assert_eq!((x.pos, x.mm, x.contig as usize, y.pos), (from, 10, t, 2 * p + 200 - from));
+                }
+            }
+        }
+        // a read across a border is not placed, and mates on two contigs are not a pair
+        let [x, y] = ix.pair(&s[89_950..90_050], &mate(&s[90_150..90_250]));
+        assert!(x.is_none() && y.is_some_and(|h| h.contig == 2));
+        let [x, y] = ix.pair(&s[89_850..89_950], &mate(&s[90_150..90_250])).map(Option::unwrap);
+        assert!((x.contig, y.contig) == (0, 2) && x.mapq <= 25 && y.mapq <= 25);
+        // a genome shorter than a read
+        assert!(Index::new(&genome(bases(60, 7))).pair(&s[..100], &s[200..300]).iter().all(|h| h.is_none()))
+    }
+    /// The size of a rat genome: N except around 2^31, where positions stop fitting in 31 bits, and at the end.
+    #[test]
+    #[ignore = "needs 4 GB of memory; run with: cargo test --release -- --ignored"]
+    fn pairs_are_placed_in_a_rat_sized_genome() {
+        let (n, m) = (2_650_000_000, 1_000_000);
+        let mut s = vec![4u8; n];
+        let parts = [0, (1 << 31) - m / 2, n - m];
+        for (i, &a) in parts.iter().enumerate() {
+            s[a..a + m].copy_from_slice(&bases(m, 10 + i as u64))
+        }
+        let rf = genome(s);
+        let ix = Index::new(&rf);
+        for a in parts {
+            places(&ix, &rf.seq, (a + 50..a + m - 400).step_by(9973))
+        }
+        places(&ix, &rf.seq, (1 << 31) - 310..(1 << 31) + 10)
     }
 }

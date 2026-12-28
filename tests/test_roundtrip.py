@@ -1,3 +1,4 @@
+import json
 import pathlib
 import subprocess
 import sys
@@ -24,6 +25,46 @@ def test_exact_store_returns_every_record(cohort, tmp_path, profile, extra):
     seqzarr.check(store)
     seqzarr.export(store, tmp_path / "s03.bam", "s03", original=True)
     assert records(tmp_path / "s03.bam") == records(cohort["bams"][3])
+
+
+def test_deep_pile_after_an_ordinary_start(tmp_path):
+    """33,000 fragments at one position, with a lone read before them, are further out of order than the short form allows."""
+    genome = "".join(np.random.default_rng(1).choice(list("ACGT"), 60_000))
+    (tmp_path / "ref.fa").write_text(f">chr1\n{genome}\n")
+    header = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 60_000}]})
+    spread = [(f"s{i}", 10 * i) for i in range(2000)]
+    pile = [(f"p{i}", 50_000) for i in range(33_000)]
+
+    def read(name, flag, pos, mate, size):
+        return pysam.AlignedSegment.from_dict({
+            "name": name, "flag": str(flag), "ref_name": "chr1", "ref_pos": str(pos + 1), "map_quality": "60", "cigar": "40M",
+            "next_ref_name": "=", "next_ref_pos": str(mate + 1), "length": str(size), "seq": genome[pos:pos + 40],
+            "qual": "F" * 40, "tags": []}, header)
+    left = lambda f: [read(n, 99, p, p + 105, 145) for n, p in f]
+    right = lambda f: [read(n, 147, p + 105, p, -145) for n, p in f]
+    reads = sorted(left(spread) + right(spread), key=lambda r: r.reference_start)
+    reads += [read("lone", 73, 50_000, 50_000, 0)] + left(pile) + right(pile)
+    with pysam.AlignmentFile(str(tmp_path / "a.bam"), "wb", header=header) as f:
+        for r in reads:
+            f.write(r)
+    seqzarr.convert(tmp_path / "x.zarr", tmp_path / "ref.fa", tmp_path / "a.bam", mode="exact")
+    seqzarr.verify(tmp_path / "x.zarr", [tmp_path / "a.bam"])
+
+
+def test_stores_of_a_later_format_are_refused(cohort, tmp_path):
+    store = tmp_path / "x.zarr"
+    seqzarr.convert(store, cohort["fasta"], cohort["bams"][:2], mode="lossless")
+    text = (store / "zarr.json").read_text()
+    meta = json.loads(text)
+    for version, fine in (("0.1", True), ("0.2", True), ("0.3", False), ("0.10", False), ("1.0", False)):
+        meta["attributes"]["seqzarr"]["version"] = version
+        (store / "zarr.json").write_text(json.dumps(meta))
+        if fine:
+            assert xr.open_dataset(store).sizes["read"] > 0
+        else:
+            for use in (xr.open_dataset, seqzarr.check, lambda p: seqzarr.export(p, tmp_path / "a.bam", "s00")):
+                with pytest.raises(RuntimeError, match=f"format version {version}.*newer SeqZarr"):
+                    use(store)
 
 
 def test_content_id_does_not_depend_on_profile(cohort, tmp_path):

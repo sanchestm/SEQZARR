@@ -1,5 +1,5 @@
 //! Minimal Zarr v3 writer and reader: regular grid, sharding_indexed, consolidated metadata.
-use crate::{codec::*, rans::*};
+use crate::{codec::*, rans::*, remote::*};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::{
@@ -50,6 +50,8 @@ impl Store {
     pub fn create(root: &Path, profile: Profile) -> Self {
         const OURS: &[&str] = &[
             "zarr.json",
+            "headers",
+            "selection",
             "reads",
             "templates",
             "pairs",
@@ -168,7 +170,60 @@ impl Store {
         }
         h.update(attrs["seqzarr"]["headers"].to_string().as_bytes());
         attrs["seqzarr"]["integrity"] = json!({"algorithm":"blake3","content_id":h.finalize().to_hex().to_string(),"arrays":self.content.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),"files":self.files.iter().cloned().collect::<std::collections::BTreeMap<_, _>>()});
+        // with the size of every file, a reader behind a link knows where each shard index is
+        let sizes = self.files.iter().map(|f| (f.0.clone(), json!(fs::metadata(self.root.join(&f.0)).unwrap().len())));
+        attrs["seqzarr"]["integrity"]["sizes"] = Value::Object(sizes.collect());
+        if self.meta.iter().any(|m| m.0 == "headers/text") {
+            attrs["seqzarr"].as_object_mut().unwrap().remove("headers");
+        }
         self.finish_ref(attrs)
+    }
+    /// Write some chunks of another store's array as they are. Absent chunks count as empty, which Zarr reads as the fill value.
+    pub fn copy(&mut self, path: &str, meta: &Value, chunks: &[usize], read: &dyn Fn(usize) -> Vec<u8>) {
+        let mut m = meta.clone();
+        let old = m["chunk_grid"]["configuration"]["chunk_shape"][0].as_u64().unwrap() as usize;
+        let chunk = m["codecs"][0]["configuration"]["chunk_shape"][0].as_u64().unwrap() as usize;
+        // small shards, because each one carries an index of all its chunks
+        let per = (old / chunk).min(1024);
+        m["chunk_grid"]["configuration"]["chunk_shape"][0] = json!(per * chunk);
+        let two = m["shape"].as_array().unwrap().len() == 2;
+        let dir = self.root.join(path);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("zarr.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        for g in chunks.chunk_by(|x, y| x / per == y / per) {
+            let mut out = vec![];
+            let mut index = vec![255u8; per * 16];
+            for &c in g {
+                let d = read(c);
+                let i = c % per * 16;
+                index[i..i + 8].copy_from_slice(&(out.len() as u64).to_le_bytes());
+                index[i + 8..i + 16].copy_from_slice(&(d.len() as u64).to_le_bytes());
+                out.extend(d)
+            }
+            let crc = crc32c::crc32c(&index);
+            out.extend(index);
+            out.extend(crc.to_le_bytes());
+            let s = g[0] / per;
+            let key = if two { format!("{path}/c/{s}/0") } else { format!("{path}/c/{s}") };
+            let f = self.root.join(&key);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(&f, &out).unwrap_or_else(|e| panic!("cannot write {}: {e}", f.display()));
+            self.files.push((key, blake3::Hasher::new().update_rayon(&out).finalize().to_hex().to_string()))
+        }
+        self.meta.push((path.into(), m))
+    }
+    /// Root of a copied selection. It keeps the content ID of the store it came from. Returns the bytes of all chunks.
+    pub fn finish_copy(mut self, mut attrs: Value) -> u64 {
+        self.files.sort();
+        let size = |f: &String| fs::metadata(self.root.join(f)).unwrap().len();
+        let sizes: serde_json::Map<String, Value> =
+            self.files.iter().map(|f| (f.0.clone(), json!(size(&f.0)))).collect();
+        let n = self.files.iter().map(|f| size(&f.0)).sum();
+        let i = &mut attrs["seqzarr"]["integrity"];
+        i["files"] = json!(self.files.iter().cloned().collect::<std::collections::BTreeMap<_, _>>());
+        i["sizes"] = Value::Object(sizes);
+        self.finish_ref(attrs);
+        n
     }
     fn finish_ref(&self, attrs: Value) {
         for g in self.meta.iter().filter(|m| m.1["node_type"] == "group").map(|m| m.0.clone()) {
@@ -390,16 +445,63 @@ impl Arr {
 /// Read-only handle. One JSON read opens the whole store.
 type Shards = std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<(fs::File, Vec<u8>)>>>;
 pub struct Reader {
+    /// Hash of the root metadata, which lists the hash of every file.
+    pub id: String,
     cache: Shards,
     pub root: PathBuf,
+    /// Set for stores behind a link, and while a selection is being saved: chunks then go through a cache.
+    pub far: Option<Chunks>,
     pub meta: Value,
     pub prior: Option<QualPrior>,
     pub fast: Option<Fast>,
+    partial: bool,
+}
+/// Version of the store layout that is written, see docs/FORMAT.md. It must change with anything that older readers would
+/// misread, because they refuse stores of a later version.
+pub const VERSION: &str = "0.2";
+fn readable(v: &str) -> bool {
+    let n = |v: &str| -> Option<(u32, u32)> {
+        let (a, b) = v.split_once('.')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    };
+    n(v).is_some_and(|x| x <= n(VERSION).unwrap())
 }
 impl Reader {
     pub fn open(root: &Path) -> Self {
-        let meta: Value = serde_json::from_slice(&fs::read(root.join("zarr.json")).unwrap()).unwrap();
-        let mut r = Reader { cache: Default::default(), root: root.into(), meta, prior: None, fast: None };
+        Self::open_with(root, &Access::default(), None)
+    }
+    /// `spool` collects every chunk that is used, for saving a selection.
+    pub fn open_with(root: &Path, access: &Access, spool: Option<Log>) -> Self {
+        let at = root.to_string_lossy();
+        let files = Files::open(&at, access).unwrap_or_else(|e| panic!("cannot open the store: {e}"));
+        let direct = matches!(files, Files::Dir(_));
+        let text = files.whole("zarr.json").unwrap_or_else(|e| panic!("cannot open the store: {e}"));
+        let meta: Value =
+            serde_json::from_slice(&text).unwrap_or_else(|_| panic!("{}/zarr.json is not Zarr metadata", public(&at)));
+        assert!(meta["attributes"]["seqzarr"].is_object(), "{} is a Zarr store, but not a SeqZarr one", public(&at));
+        let v = meta["attributes"]["seqzarr"]["version"].as_str().unwrap_or("0.1");
+        assert!(
+            readable(v),
+            "{} has format version {v}, and this SeqZarr reads versions up to {VERSION}: install a newer SeqZarr",
+            public(&at)
+        );
+        let spooled = spool.is_some();
+        // Names this very store. The content ID would not do: it is the same for every profile and chunk size of the same reads.
+        let id = blake3::hash(&text).to_hex()[..16].to_string();
+        let far = (!direct || spooled).then(|| {
+            let a = &meta["attributes"]["seqzarr"]["integrity"];
+            let sizes = a["sizes"].as_object().into_iter().flatten();
+            let sizes = sizes.map(|(k, v)| (k.clone(), v.as_u64().unwrap())).collect();
+            let log = spool.or_else(|| {
+                let d = access.cache_dir.as_ref()?;
+                Some(Log::open(d, &id).unwrap_or_else(|e| panic!("cache folder {}: {e}", d.display())))
+            });
+            Chunks::new(files, sizes, access.cache_bytes.unwrap_or(256 << 20), log, spooled)
+        });
+        let partial = meta["attributes"]["seqzarr"]["selection"].is_object();
+        let mut r =
+            Reader { id, cache: Default::default(), root: root.into(), far, meta, prior: None, fast: None, partial };
+        r.warm(&[("models/qual_prior", 0, usize::MAX), ("models/qual_fast", 0, usize::MAX)]);
         if r.has("models/qual_prior") {
             r.prior = Some(QualPrior::from_bytes(&r.all("models/qual_prior")))
         }
@@ -414,6 +516,13 @@ impl Reader {
         }
         r
     }
+    /// All bytes of one file of the store.
+    pub fn whole(&self, file: &str) -> Result<Vec<u8>, String> {
+        match &self.far {
+            Some(f) => f.files.whole(file),
+            None => fs::read(self.root.join(file)).map_err(|e| e.to_string()),
+        }
+    }
     pub fn arr(&self, p: &str) -> &Value {
         &self.meta["consolidated_metadata"]["metadata"][p]
     }
@@ -426,32 +535,114 @@ impl Reader {
     pub fn all(&self, p: &str) -> Vec<u8> {
         self.read(p, 0, self.rows(p))
     }
+    /// Rows per chunk and per shard, and whether the array has columns.
+    fn grid(&self, p: &str) -> (usize, usize, bool) {
+        let m = self.arr(p);
+        let chunk = m["codecs"][0]["configuration"]["chunk_shape"][0].as_u64().unwrap() as usize;
+        let shard = m["chunk_grid"]["configuration"]["chunk_shape"][0].as_u64().unwrap() as usize;
+        (chunk, shard, m["shape"].as_array().unwrap().len() == 2)
+    }
+    /// Rows per chunk of an array.
+    pub fn chunk_rows(&self, p: &str) -> usize {
+        self.grid(p).0
+    }
+    fn fetch(&self, far: &Chunks, p: &str, want: &[usize]) -> Vec<std::sync::Arc<Vec<u8>>> {
+        let (chunk, shard, two) = self.grid(p);
+        let file = |s: usize| if two { format!("{p}/c/{s}/0") } else { format!("{p}/c/{s}") };
+        far.chunks(p, want, shard / chunk, &file).unwrap_or_else(|e| panic!("{e}"))
+    }
+    /// Bring rows of several arrays into the cache at once, instead of one round trip after another. Local stores skip it.
+    pub fn warm(&self, want: &[(&str, usize, usize)]) {
+        let Some(far) = &self.far else { return };
+        let one = |&(p, a, b): &(&str, usize, usize)| {
+            if self.has(p) && a < b.min(self.rows(p)) {
+                let chunk = self.grid(p).0;
+                self.fetch(far, p, &(a / chunk..=(b.min(self.rows(p)) - 1) / chunk).collect::<Vec<_>>());
+            }
+        };
+        if want.len() == 1 {
+            one(&want[0])
+        } else {
+            // plain threads: they only wait, and must not pick up other work meanwhile
+            std::thread::scope(|s| {
+                let h: Vec<_> = want.iter().map(|w| s.spawn(|| one(w))).collect();
+                for h in h {
+                    if let Err(e) = h.join() {
+                        std::panic::resume_unwind(e)
+                    }
+                }
+            })
+        }
+    }
     /// Plain little-endian bytes of rows a..b; touches only the shard index and the inner chunks it needs.
     pub fn read(&self, p: &str, a: usize, b: usize) -> Vec<u8> {
+        self.load(p, a, b, true)
+    }
+    /// The same on the calling thread only, for use inside a lock or a one-time initialiser.
+    pub fn read_alone(&self, p: &str, a: usize, b: usize) -> Vec<u8> {
+        self.load(p, a, b, false)
+    }
+    fn load(&self, p: &str, a: usize, b: usize, parallel: bool) -> Vec<u8> {
         if a >= b {
             return vec![];
         }
         let m = self.arr(p);
-        let sc = &m["codecs"][0]["configuration"];
-        let chunk = sc["chunk_shape"][0].as_u64().unwrap() as usize;
-        let shard = m["chunk_grid"]["configuration"]["chunk_shape"][0].as_u64().unwrap() as usize;
+        let (chunk, shard, two) = self.grid(p);
         let per = shard / chunk;
-        let two = m["shape"].as_array().unwrap().len() == 2;
         let l = if two { m["shape"][1].as_u64().unwrap() as usize } else { 1 };
         let w = width(m["data_type"].as_str().unwrap());
         let rb = w * l;
-        let cname = sc["codecs"][0]["name"].as_str().unwrap();
-        use std::os::unix::fs::FileExt;
+        let cname = m["codecs"][0]["configuration"]["codecs"][0]["name"].as_str().unwrap();
+        let missing = || -> ! { panic!("{p}: these reads are not part of this saved selection") };
+        let dec = |c: usize, buf: &[u8]| {
+            if buf.is_empty() {
+                missing()
+            }
+            let k = buf.len() - 4;
+            assert_eq!(crc32c::crc32c(&buf[..k]).to_le_bytes(), buf[k..], "damaged chunk {c} in {p}");
+            let buf = &buf[..k];
+            let d = match cname {
+                "seqzarr.packfast" => unpack_fast(buf, w, chunk * rb),
+                "seqzarr.qualfast" => self.fast.as_ref().unwrap().decode(buf, l, chunk),
+                "seqzarr.pack" => pack_decode(buf, w, chunk * rb),
+                "seqzarr.qual" => qual_decode(buf, l, chunk, self.prior.as_ref()),
+                _ => zstd::bulk::decompress(buf, chunk * rb).unwrap(),
+            };
+            let lo = a.max(c * chunk) - c * chunk;
+            let hi = b.min((c + 1) * chunk) - c * chunk;
+            if lo == 0 && hi * rb == d.len() {
+                d
+            } else {
+                d[lo * rb..hi * rb].to_vec()
+            }
+        };
+        let (first, last) = (a / chunk, (b - 1) / chunk);
+        if let Some(far) = &self.far {
+            let raw = self.fetch(far, p, &(first..=last).collect::<Vec<_>>());
+            let one = |(i, x): (usize, &std::sync::Arc<Vec<u8>>)| dec(first + i, x);
+            return if raw.len() == 1 {
+                dec(first, &raw[0])
+            } else if parallel {
+                raw.par_iter().enumerate().map(one).collect::<Vec<_>>().concat()
+            } else {
+                raw.iter().enumerate().flat_map(one).collect()
+            };
+        }
         let mut raw = vec![];
         for s in a / shard..=(b - 1) / shard {
             let key = if two { format!("{p}/c/{s}/0") } else { format!("{p}/c/{s}") };
             let known = self.cache.lock().unwrap().get(&key).cloned();
             let e = known.unwrap_or_else(|| {
-                let f = fs::File::open(self.root.join(&key)).unwrap_or_else(|e| panic!("{key}: {e}"));
+                let f = fs::File::open(self.root.join(&key)).unwrap_or_else(|e| {
+                    if self.partial {
+                        missing()
+                    }
+                    panic!("{key}: {e}")
+                });
                 let n = f.metadata().unwrap().len();
                 let il = per * 16 + 4;
                 let mut ix = vec![0; il];
-                f.read_exact_at(&mut ix, n - il as u64).unwrap();
+                read_at(&f, &mut ix, n - il as u64).unwrap();
                 assert_eq!(
                     u32::from_le_bytes(ix[per * 16..].try_into().unwrap()),
                     crc32c::crc32c(&ix[..per * 16]),
@@ -464,37 +655,31 @@ impl Reader {
             // neighbouring chunks sit side by side in the file: fetch them with one request
             let g = |k: usize| {
                 let r = |i: usize| u64::from_le_bytes(e.1[i..i + 8].try_into().unwrap()) as usize;
+                if r(k * 16) == usize::MAX {
+                    missing()
+                }
                 (r(k * 16), r(k * 16 + 8))
             };
-            let (c0, c1) = ((a / chunk).max(s * per), ((b - 1) / chunk).min(s * per + per - 1));
+            let (c0, c1) = (first.max(s * per), last.min(s * per + per - 1));
             let (o0, _) = g(c0 - s * per);
             let (o1, n1) = g(c1 - s * per);
             let mut big = vec![0; o1 + n1 - o0];
-            e.0.read_exact_at(&mut big, o0 as u64).unwrap();
-            for c in c0..=c1 {
-                let (o, n) = g(c - s * per);
-                raw.push((c, big[o - o0..o - o0 + n].to_vec()))
-            }
+            read_at(&e.0, &mut big, o0 as u64).unwrap();
+            raw.push((c0, c1, o0, big, e))
         }
-        let dec = |(c, mut buf): (usize, Vec<u8>)| {
-            let k = buf.len() - 4;
-            assert_eq!(crc32c::crc32c(&buf[..k]).to_le_bytes(), buf[k..], "damaged chunk {c} in {p}");
-            buf.truncate(k);
-            let d = match cname {
-                "seqzarr.packfast" => unpack_fast(&buf, w, chunk * rb),
-                "seqzarr.qualfast" => self.fast.as_ref().unwrap().decode(&buf, l, chunk),
-                "seqzarr.pack" => pack_decode(&buf, w, chunk * rb),
-                "seqzarr.qual" => qual_decode(&buf, l, chunk, self.prior.as_ref()),
-                _ => zstd::bulk::decompress(&buf, chunk * rb).unwrap(),
-            };
-            let lo = a.max(c * chunk) - c * chunk;
-            let hi = b.min((c + 1) * chunk) - c * chunk;
-            d[lo * rb..hi * rb].to_vec()
+        let find = |c: usize| {
+            let (c0, _, o0, big, e) = raw.iter().find(|r| r.0 <= c && c <= r.1).unwrap();
+            let _ = c0;
+            let k = c % per * 16;
+            let r = |i: usize| u64::from_le_bytes(e.1[i..i + 8].try_into().unwrap()) as usize;
+            &big[r(k) - o0..r(k) - o0 + r(k + 8)]
         };
-        if raw.len() > 1 {
-            raw.into_par_iter().map(dec).collect::<Vec<_>>().concat()
+        if first == last {
+            dec(first, find(first))
+        } else if parallel {
+            (first..=last).into_par_iter().map(|c| dec(c, find(c))).collect::<Vec<_>>().concat()
         } else {
-            dec(raw.pop().unwrap())
+            (first..=last).flat_map(|c| dec(c, find(c))).collect()
         }
     }
 }

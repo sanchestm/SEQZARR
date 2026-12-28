@@ -1,5 +1,5 @@
 //! The command line. `run` is also what the Python package calls.
-use crate::{bam, convert::*, store::*, zarr::*};
+use crate::{bam, convert::*, ingest::ingest, store::*, zarr::*};
 use std::{
     path::{Path, PathBuf},
     time::Instant,
@@ -17,6 +17,8 @@ fn opts(a: &[String], fa: Option<&str>) -> Opts {
         read_len: a.iter().find_map(|x| x.strip_prefix("--read-length=")).map(|x| x.parse().expect("number")),
         auto_fallback: q.is_empty() && c.is_empty() && !has("--correct"),
         shard_bytes: val("--shard-mb=", 512) << 20,
+        sort_bytes: val("--sort-mb=", 512) << 20,
+        temp: a.iter().find_map(|x| x.strip_prefix("--temp=")).map(PathBuf::from),
         profile: if has("--open") {
             Profile::Open
         } else if has("--archive") {
@@ -82,6 +84,11 @@ fn opts(a: &[String], fa: Option<&str>) -> Opts {
 pub fn run(a: &[String]) -> i32 {
     let has = |f: &str| a.iter().any(|x| x == f);
     let pos: Vec<&String> = a.iter().filter(|x| !x.starts_with("--")).collect();
+    if pos.iter().any(|p| crate::remote::is_link(p)) {
+        // most threads wait for the network, so use more of them than there are cores
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get()).max(16);
+        let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+    }
     let t = Instant::now();
     // a mistyped --lossless must not quietly produce a lossy store
     const KNOWN: &[&str] = &[
@@ -105,6 +112,8 @@ pub fn run(a: &[String]) -> i32 {
         "--qual=",
         "--correct=",
         "--drop-tags=",
+        "--sort-mb=",
+        "--temp=",
         "--min-quality=",
         "--min-mapq=",
         "--mismatches=",
@@ -193,12 +202,15 @@ pub fn run(a: &[String]) -> i32 {
             }
         }
         Some("check") => {
+            if crate::remote::is_link(pos[1]) {
+                println!("check reads every byte, so it works on a local copy; chunks from a link are checked as they arrive");
+                return 1;
+            }
             let r = Reader::open(Path::new(pos[1]));
             let f = r.meta["attributes"]["seqzarr"]["integrity"]["files"].as_object().unwrap();
             let mut bad = 0;
             for (p, h) in f {
-                let ok = std::fs::read(r.root.join(p))
-                    .is_ok_and(|b| blake3::hash(&b).to_hex().as_str() == h.as_str().unwrap());
+                let ok = r.whole(p).is_ok_and(|b| blake3::hash(&b).to_hex().as_str() == h.as_str().unwrap());
                 if !ok {
                     bad += 1;
                     println!("DAMAGED OR MISSING {p}")
@@ -376,10 +388,7 @@ pub fn run(a: &[String]) -> i32 {
             let at: Vec<usize> = pos[2..]
                 .iter()
                 .map(|p| {
-                    c.samples
-                        .iter()
-                        .position(|x| *x == Path::new(p).file_stem().unwrap().to_string_lossy())
-                        .expect("no such sample")
+                    c.samples.iter().position(|x| *x == crate::convert::stem(Path::new(p))).expect("no such sample")
                 })
                 .collect();
             let mut b: Vec<Option<bam::Stream>> = (0..c.ns).map(|_| None).collect();
@@ -447,13 +456,15 @@ seqzarr fastq   STORE SAMPLE R1.fq R2.fq
 seqzarr counts  STORE OUT.zarr [--reads]             allele counts per site and sample
 seqzarr find    STORE SEQUENCE [--mismatches=2]
 seqzarr verify  STORE IN.bam...                      compare every byte (stores made with --exact)
+seqzarr pack    STORE OUT.zarr.zip                   one file, for signed links (Python package only)
 seqzarr check   STORE | read STORE CONTENT_ID:ROW | detect FILE...
 
 convert and ingest keep qualities where they can matter, correct sequencing errors with an undo log, drop XA and XS, and
 use row numbers as read names. --lossless keeps everything but the names; --exact keeps those too. Also:
   --qual=exact | auto[,min:3][,below:20] | bins:10,20,30,35 | sites:FILE   --keep-tags | --drop-tags=XA,XS
   --no-correct | --correct=0.8 | --no-undo   --archive (smallest) | --open (stock Zarr codecs)
-  --window=250000  --shard-mb=512  --read-length=N  --ref-external  --consensus"
+  --window=250000  --shard-mb=512  --read-length=N  --ref-external  --consensus
+ingest sorts reads on disk next to the store: --temp=DIR puts them elsewhere, --sort-mb=512 is the memory for sorting"
         ),
     }
     0

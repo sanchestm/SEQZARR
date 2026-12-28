@@ -2,55 +2,71 @@
 use crate::{bam::*, store::*, zarr::*};
 use rayon::prelude::*;
 use serde_json::json;
-use std::{
-    collections::{HashMap, VecDeque},
-    path::Path,
-};
+use std::{collections::VecDeque, path::Path};
 
 /// One base seen at a variable position: (site, sample, base, quality, fragment).
 pub(crate) type Seen = (u32, u32, u8, u8, u64);
 impl Cohort {
     /// Good bases at the given genome offsets, from the reads that start in window w. A fragment counts once per site.
     pub(crate) fn at_sites(&self, w: usize, s0: usize, s1: usize, sites: &[u32], min_q: u8, min_mapq: u8) -> Vec<Seen> {
-        let mut o = vec![];
-        let recs = self.window_records(w, s0, s1);
-        let first = self.ptr[w * self.ns + s0];
-        let mut row = first;
-        for (s, recs) in recs.iter().enumerate() {
-            let mut frag: HashMap<&[u8], u64> = HashMap::new();
-            let from = o.len();
-            for r in recs {
-                let v = view(r);
-                let id = *frag.entry(v.name).or_insert(row);
-                row += 1;
-                if v.tid < 0 || v.flag & 0xF04 != 0 || v.mapq < min_mapq || v.qual.first() == Some(&255) {
-                    continue;
-                }
-                let (mut g, mut q) = (self.rf.start[v.tid as usize] + v.pos as usize, 0usize);
-                for &x in &v.cigar {
-                    let n = (x >> 4) as usize;
-                    match x & 15 {
-                        0 | 7 | 8 => {
-                            let mut k = sites.partition_point(|&p| (p as usize) < g);
-                            while k < sites.len() && (sites[k] as usize) < g + n {
-                                let i = q + sites[k] as usize - g;
-                                let b = CODE[v.seq[i] as usize];
-                                if b < 4 && v.qual[i] >= min_q {
-                                    o.push((k as u32, (s0 + s) as u32, b, v.qual[i], id))
-                                }
-                                k += 1
+        let mut o: Vec<Seen> = vec![];
+        let (a, b) = (self.cell(w, s0).0, self.cell(w, s1 - 1).1);
+        let tid = self.contig(a);
+        if a == b || tid < 0 {
+            return o;
+        }
+        let z = &self.z;
+        let l = z.arr("reads/qual")["shape"][1].as_u64().unwrap() as usize;
+        z.warm(&[("reads/mapq", a, b), ("reads/derived", a, b), ("reads/qual", a, b)]);
+        let (mapq, derived, qual) =
+            (z.read("reads/mapq", a, b), z.read("reads/derived", a, b), z.read("reads/qual", a, b));
+        let (pos, flag, mate) = self.place(a, b);
+        // both reads of a pair carry the row of the first one
+        let mut id: Vec<u64> = (a as u64..b as u64).collect();
+        for i in 0..mate.len() {
+            if mate[i] > 0 {
+                id[i + mate[i] as usize] = id[i]
+            }
+        }
+        let start = self.rf.start[tid as usize];
+        let sp = self.span(a, b, pos);
+        let mut per: Vec<Vec<Seen>> = vec![vec![]; s1 - s0];
+        let mut s = s0;
+        self.bases(&sp, a, |r, seq| {
+            while self.cell(w, s).1 <= a + r {
+                s += 1
+            }
+            if flag[r] & 0xF04 != 0 || mapq[r] < min_mapq || derived[r] & D_NOQ != 0 {
+                return;
+            }
+            let q8 = &qual[r * l..r * l + seq.len()];
+            let (mut g, mut q) = (start + sp.pos[r] as usize, 0usize);
+            for &x in &self.cigars()[sp.cid[r] as usize] {
+                let n = (x >> 4) as usize;
+                match x & 15 {
+                    0 | 7 | 8 => {
+                        let mut k = sites.partition_point(|&p| (p as usize) < g);
+                        while k < sites.len() && (sites[k] as usize) < g + n {
+                            let i = q + sites[k] as usize - g;
+                            // qualities are stored in sequencing order
+                            let v = if flag[r] & 16 != 0 { q8[seq.len() - 1 - i] } else { q8[i] };
+                            if seq[i] < 4 && v >= min_q {
+                                per[s - s0].push((k as u32, s as u32, seq[i], v, id[r]))
                             }
-                            g += n;
-                            q += n
+                            k += 1
                         }
-                        1 | 4 => q += n,
-                        2 | 3 => g += n,
-                        _ => {}
+                        g += n;
+                        q += n
                     }
+                    1 | 4 => q += n,
+                    2 | 3 => g += n,
+                    _ => {}
                 }
             }
+        });
+        for mut t in per {
+            let t = &mut t[..];
             // both mates over one site are one observation: keep the better base
-            let t = &mut o[from..];
             t.sort_unstable_by_key(|x| (x.0, x.4, std::cmp::Reverse(x.3)));
             let mut last = (u32::MAX, 0);
             let mut keep: Vec<Seen> = vec![];
@@ -60,7 +76,6 @@ impl Cohort {
                     last = (x.0, x.4)
                 }
             }
-            o.truncate(from);
             o.extend(keep)
         }
         o

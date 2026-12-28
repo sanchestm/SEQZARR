@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.5.1
+
+- FASTQ import no longer holds the reads in memory, so many samples can be imported at once. Sorted reads wait in a temporary
+  folder next to the store; `temp` and `sort_mb` (`--temp=`, `--sort-mb=`) change the place and the memory for sorting.
+- Fixed: a FASTQ read shorter than about 32 bases in a repeat could stop the import, or be placed with an impossible gap.
+- Fixed: FASTQ reads at the very start or end of the genome could stay unplaced, and mates on two neighbouring contigs were
+  reported as a confident pair. Reads are now placed within one contig.
+- Fixed: a BAM with more than about 32,000 fragments at one position could stop the conversion.
+- Error correction and reduced qualities use the commonest quality of the reads instead of always 37. Stores change only where
+  that is another value; `usual_quality` in the metadata lists it per sample.
+- Stores written in a later format version are refused with a message. Versions up to 0.5.0 do not check this.
+- `pip install git+https://github.com/sanchestm/SEQZARR` works without installing Rust first, and the code builds for Windows.
+- The store format did not change.
+
+## 0.5.0
+
+- `seqzarr.pack(STORE, "store.zarr.zip")` (also `seqzarr pack`) puts a store into one file, so that a single presigned link opens
+  it, still downloading only what is needed. Packed stores also open from disk.
+- AWS credentials found by themselves are renewed during long sessions and no longer copied into pickled datasets.
+- `s3://` works for buckets in any region without naming it, and for paths with spaces and other special characters.
+- `convert` finds AWS profiles and single sign-on for `s3://` BAMs too.
+- Narrowing in steps, such as `.sel(sample=...).sel(pos=...)`, downloads no more than doing it at once.
+- Fixed: `cache_dir` and interrupted downloads mixed up two stores of the same reads written with different profiles.
+- FASTQ import handles genomes up to 4.29 Gb (before: 2.1 Gb), such as rat. Building the index needs about half the memory
+  and is faster. Reads are placed exactly as before.
+
+## 0.4.0
+
+- `seqzarr.open(LINK)` for stores behind `https://`, `s3://` and `gs://`. Only the byte ranges under a selection are downloaded.
+- `ds.seqzarr.estimate()`, `filter()`, `load()`, `batches()`, `download()`, `to_bam()`, `info()`, `header()` and `traffic`.
+- `download()` saves a selection as a small store of its own, continues after an interruption and works offline.
+- `convert` reads BAMs from links, presigned ones included.
+- Store version 0.2 adds small indexes and file sizes for use over links. Stores from 0.1 to 0.3 still open; convert them again
+  for remote use. Read groups moved from the root attributes to `headers/read_groups`.
+- `tag_AS` loads about 20% faster.
+
 ## 0.3.0
 
 - New columns: `sequence` (text), `ref_pos` (genome position of each base) and `reverse`; `cycle` has labels.

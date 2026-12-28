@@ -2,6 +2,7 @@
 use crate::{
     bam::{self, *},
     codec::*,
+    ingest::Runs,
     rans::Fast,
     store::*,
     zarr::*,
@@ -19,6 +20,9 @@ pub struct Opts {
     /// Policy came from the defaults, so it may be relaxed for cohorts too small to judge reads.
     pub auto_fallback: bool,
     pub shard_bytes: usize,
+    /// FASTQ import: memory for sorting reads, and the folder for sorted runs (default: next to the store).
+    pub sort_bytes: usize,
+    pub temp: Option<PathBuf>,
     pub profile: Profile,
     pub window: usize,
     pub prior: bool,
@@ -33,9 +37,13 @@ pub struct Opts {
     pub drop_tags: Vec<String>,
 }
 
-/// Reads of one rat in coordinate order, from a file or from memory.
+enum From {
+    Bam(Stream),
+    Fastq(Runs),
+}
+/// Reads of one rat in coordinate order, from a BAM or from sorted runs of placed FASTQ reads.
 pub struct Source {
-    s: Option<Stream>,
+    s: From,
     q: VecDeque<Vec<u8>>,
     pub header: String,
     refs: Vec<(String, u32)>,
@@ -46,14 +54,17 @@ impl Source {
         let mut s = Stream::open(p);
         s.batch = batch;
         let (header, refs, bases) = (std::mem::take(&mut s.header), std::mem::take(&mut s.refs), s.bytes as f64 / 0.67);
-        Source { s: Some(s), q: VecDeque::new(), header, refs, bases }
+        Source { s: From::Bam(s), q: VecDeque::new(), header, refs, bases }
     }
-    pub fn mem(b: Bam) -> Self {
-        let bases = b.recs.iter().map(|r| i32at(r, 16) as f64).sum();
-        Source { s: None, q: b.recs.into(), header: b.header, refs: b.refs, bases }
+    pub fn runs(r: Runs, header: String, refs: Vec<(String, u32)>) -> Self {
+        Source { bases: r.bases, s: From::Fastq(r), q: VecDeque::new(), header, refs }
     }
     fn more(&mut self) -> bool {
-        match self.s.as_mut().and_then(|s| s.record()) {
+        let r = match &mut self.s {
+            From::Bam(s) => s.record(),
+            From::Fastq(s) => s.record(),
+        };
+        match r {
             Some(r) => {
                 self.q.push_back(r);
                 true
@@ -82,6 +93,22 @@ impl Source {
             o.push(self.q.pop_front().unwrap())
         }
     }
+}
+
+/// The commonest good quality (20 or more) among the first reads of each sample and of all samples together: 37 on many
+/// NovaSeq runs, other values elsewhere. Samples from different machines may be mixed.
+fn usual_quality(src: &[Source]) -> (Vec<u8>, u8) {
+    let count = |s: &Source| {
+        let mut n = [0u64; 94];
+        for r in &s.q {
+            view(r).qual.iter().filter(|q| (20..94).contains(*q)).for_each(|&q| n[q as usize] += 1)
+        }
+        n
+    };
+    let top = |n: &[u64; 94]| (20..94).max_by_key(|&q| n[q as usize]).filter(|&q| n[q as usize] > 0);
+    let n: Vec<[u64; 94]> = src.iter().map(count).collect();
+    let all = top(&std::array::from_fn(|q| n.iter().map(|x| x[q]).sum())).unwrap_or(37);
+    (n.iter().map(|x| top(x).unwrap_or(all)).collect(), all)
 }
 
 /// Base counts of the whole cohort for the stretch of genome being worked on. Nothing is assumed about which positions
@@ -183,6 +210,8 @@ pub struct Fix {
     alt: [Vec<u64>; 2],
     seen: Vec<[u64; 2]>,
     err: [f64; 94],
+    /// The cohort's commonest good quality, which stands for the reads that support a base.
+    usual: u8,
     min_p: f64,
     on: bool,
     pub log: bool,
@@ -280,7 +309,7 @@ impl Fix {
         let e = self.err[(q as usize).min(93)];
         let mut v = PRIOR * (s + 0.5) / (d + 1.0);
         if s > 0.0 {
-            v *= (1.0 / (d * self.err[37].max(1e-4))).max(1.0).powf(s.min(2.0))
+            v *= (1.0 / (d * self.err[self.usual as usize].max(1e-4))).max(1.0).powf(s.min(2.0))
         }
         (e / 3.0) / (e / 3.0 + v)
     }
@@ -406,6 +435,7 @@ impl Cell {
         fix: Option<&Fix>,
         graph: Option<&Fix>,
         l: usize,
+        usual: u8,
         dist: i64,
         by_fragment: bool,
         old: &HashMap<Vec<u8>, u64>,
@@ -591,7 +621,6 @@ impl Cell {
                             }
                         }
                         Quals::Sites { keep, below } => {
-                            let top = 37u8; // everything unremarkable reads as one good value
                             if v.flag & 4 == 0 {
                                 let (mut rp, mut qp) = (rf.start[v.tid as usize] + v.pos as usize, 0usize);
                                 for &x in &v.cigar {
@@ -604,7 +633,7 @@ impl Cell {
                                                     && sq[qp + k] == rf.code[g]
                                                     && keep[g / 64] >> (g % 64) & 1 == 0
                                                 {
-                                                    q[qp + k] = top
+                                                    q[qp + k] = usual // everything unremarkable reads as one good value
                                                 }
                                             }
                                             rp += n;
@@ -805,7 +834,7 @@ impl Cell {
             ms.push(i32at(&e.hot[7], 4 * i) as u32)
         }
         if by_fragment {
-            let p = Place::encode(&ps, &fs, &ms).expect("reads at one position are too far out of order");
+            let p = Place::encode(&ps, &fs, &ms).unwrap_or_else(|| Place::listed(ps, fs, ms));
             let h = &mut e.hot;
             for x in &p.start {
                 h[34].extend(x.to_le_bytes())
@@ -947,6 +976,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         }
         same * 20 < all.max(1)
     };
+    let (usual, common) = usual_quality(&src);
     // the cohort can only judge its own reads when enough of them overlap
     let depth = src.iter().map(|s| s.bases).sum::<f64>() / glen as f64;
     let small = o.auto_fallback && depth < 10.0;
@@ -966,6 +996,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         alt: [vec![0u64; bits], vec![0u64; bits]],
         seen: vec![[0; 2]; 94],
         err: [0.0; 94],
+        usual: common,
         min_p: correct.unwrap_or(2.0),
         on: correct.is_some(),
         log: o.undo_log,
@@ -1176,6 +1207,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
                     fx,
                     if graph { Some(&fix) } else { None },
                     l,
+                    usual[s],
                     dist,
                     frags,
                     &links[s],
@@ -1553,11 +1585,77 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         "index/read_ptr",
         "uint64",
         &b64(&read_ptr),
-        65536,
+        1024,
         0,
         "cell_edge",
         json!({"order":"window, sample","n_window":nw,"n_sample":ns})
     );
+    // small helpers for readers that must not load whole columns; they follow from other arrays, so the content ID skips them
+    let mut quiet = |name: &str, dt: &str, d: &[u8], chunk: usize, dim: &str, what: &str| {
+        let mut a = Arr::new(name, dt, None, chunk, Kind::Plain, json!(0), &[dim], json!({"long_name":what}));
+        a.hashed = false;
+        a.push(&st, d);
+        let n = a.close(&mut st);
+        sizes.push((name.into(), n))
+    };
+    let every: Vec<u64> = read_ptr.iter().copied().step_by(1024).collect();
+    quiet("index/read_ptr_coarse", "uint64", &b64(&every), 65536, "read_ptr_chunk", "every 1024th value of read_ptr");
+    let blocks = glen.div_ceil(crate::genome::BLOCK) + 1;
+    for (name, at) in [
+        ("site", sites.iter().map(|&p| p as usize).collect::<Vec<_>>()),
+        ("patch", patch.iter().map(|x| x.0 as usize).collect()),
+    ] {
+        if !at.is_empty() {
+            let p: Vec<u64> =
+                (0..blocks).map(|b| at.partition_point(|&p| p < b * crate::genome::BLOCK) as u64).collect();
+            quiet(
+                &format!("index/{name}_ptr"),
+                "uint64",
+                &b64(&p),
+                4096,
+                "genome_block_edge",
+                "first entry in each block of 262,144 bases",
+            )
+        }
+    }
+    let (mut text, mut at) = (vec![], vec![0u64]);
+    for b in &src {
+        text.extend(b.header.bytes());
+        at.push(text.len() as u64)
+    }
+    quiet("headers/text", "uint8", &text, 1 << 20, "header_byte", "BAM headers, one after another");
+    // read groups as JSON: sample, library, platform, date
+    let groups = json!(src
+        .iter()
+        .map(|b| b
+            .header
+            .lines()
+            .filter(|l| l.starts_with("@RG"))
+            .map(|l| l
+                .split('\t')
+                .skip(1)
+                .filter_map(|f| f.split_once(':'))
+                .flat_map(|(k, v)| {
+                    let mut o = vec![(k.to_string(), json!(v))];
+                    if k == "DT" {
+                        if let Some(t) = epoch(v) {
+                            o.push(("DT_epoch".into(), json!(t)))
+                        }
+                    }
+                    o
+                })
+                .collect::<serde_json::Map<_, _>>())
+            .collect::<Vec<_>>())
+        .collect::<Vec<_>>());
+    quiet(
+        "headers/read_groups",
+        "uint8",
+        groups.to_string().as_bytes(),
+        1 << 20,
+        "json_byte",
+        "read groups of every sample, as JSON text",
+    );
+    quiet("headers/ptr", "uint64", &b64(&at), 4096, "header_edge", "where each sample's header starts");
     for (k, _, e) in &edges {
         if e.out.is_empty() || (*k == "pair" && (!coded || frags)) {
             continue;
@@ -1609,27 +1707,19 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
             "consensus/position",
             "uint32",
             &patch.iter().flat_map(|x| x.0.to_le_bytes()).collect::<Vec<u8>>(),
-            65536,
+            4096,
             0,
             "patch",
             json!({"long_name":"genome offset where the cohort's most common base differs from the reference"})
         );
-        put!(
-            "consensus/base",
-            "uint8",
-            &patch.iter().map(|x| x.1).collect::<Vec<u8>>(),
-            65536,
-            0,
-            "patch",
-            none.clone()
-        )
+        put!("consensus/base", "uint8", &patch.iter().map(|x| x.1).collect::<Vec<u8>>(), 4096, 0, "patch", none.clone())
     }
     if !sites.is_empty() {
         put!(
             "consensus/variable_position",
             "uint32",
             &sites.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
-            65536,
+            4096,
             0,
             "site",
             json!({"long_name":"genome offset where reads of this cohort disagree with each other"})
@@ -1638,7 +1728,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
             "consensus/second_base",
             "uint8",
             &alts,
-            65536,
+            4096,
             0,
             "site",
             json!({"long_name":"the base that branch 1 stands for","flag_values":[0,1,2,3],"flag_meanings":"A C G T"})
@@ -1649,13 +1739,14 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
             "reference/base",
             "uint8",
             &rf.seq,
-            1 << 18,
+            1 << 16,
             4,
             "ref_pos",
             json!({"flag_values":[0,1,2,3,4],"flag_meanings":"A C G T N"})
         )
     }
     for g in [
+        "headers",
         "reads",
         "templates",
         "pairs",
@@ -1680,12 +1771,19 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         }
     }
     let text = |v: &Vec<Vec<u8>>| v.iter().map(|x| String::from_utf8_lossy(x).to_string()).collect::<Vec<_>>();
-    st.finish(json!({"seqzarr":{"version":"0.1","layout":"short","read_length":fixed_len,"reads_per_chunk":RC,"window":o.window,"pair_distance":dist,"base_differences":if graph {"branches"} else {"list"},"placement":if frags {"fragments"} else if coded {"pair_codes"} else {"plain"},"contigs":contigs,"reference":if o.embed_ref {"embedded"} else {"external"},
-        "samples":names.iter().map(|b| b.file_stem().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>(),"headers":src.iter().map(|b| b.header.clone()).collect::<Vec<_>>(),"tag_sets":text(&sdict.1),"quality_policy":policy_text,
+    st.finish(json!({"seqzarr":{"version":VERSION,"layout":"short","read_length":fixed_len,"reads_per_chunk":RC,"window":o.window,"pair_distance":dist,"base_differences":if graph {"branches"} else {"list"},"placement":if frags {"fragments"} else if coded {"pair_codes"} else {"plain"},"contigs":contigs,"reference":if o.embed_ref {"embedded"} else {"external"},
+        "samples":names.iter().map(|b| stem(b)).collect::<Vec<_>>(),"headers":src.iter().map(|b| b.header.clone()).collect::<Vec<_>>(),"rg_ids":rgs.iter().map(|r| String::from_utf8_lossy(r).trim_end_matches('\0').to_string()).collect::<Vec<_>>(),"tag_sets":text(&sdict.1),"quality_policy":policy_text,"usual_quality":if auto || matches!(asked, Quals::Sites { .. }) { json!(usual) } else { Value::Null },
         "base_correction":correct.map(|p| json!({"min_probability":p,"undo_log":o.undo_log,"measured_error_rate":fix.err[..42].iter().map(|x| (x * 1e6).round() / 1e6).collect::<Vec<_>>()})),"dropped_tags":o.drop_tags,"read_names":if o.names {"exact"} else {"row"},
         "runs":text(&pdict.1).iter().map(|t| { let f: Vec<&str> = t.split(':').collect(); json!({"instrument":f[0],"run":f.get(1),"flowcell":f.get(2)}) }).collect::<Vec<_>>(),
-        "read_groups":src.iter().map(|b| b.header.lines().filter(|l| l.starts_with("@RG")).map(|l| l.split('\t').skip(1).filter_map(|f| f.split_once(':')).flat_map(|(k, v)| { let mut o = vec![(k.to_string(), json!(v))]; if k == "DT" { if let Some(t) = epoch(v) { o.push(("DT_epoch".into(), json!(t))) } } o }).collect::<serde_json::Map<_, _>>()).collect::<Vec<_>>()).collect::<Vec<_>>(),"name_prefixes":text(&pdict.1)}}));
+        "name_prefixes":text(&pdict.1)}}));
     clock.lap("finish: tables, genome, metadata");
     clock.report();
     sizes
+}
+
+/// Sample name: the file name without folder, extension and the signature of a link.
+pub fn stem(p: &Path) -> String {
+    let t = p.to_string_lossy();
+    let t = if crate::remote::is_link(&t) { crate::remote::public(&t).to_string() } else { t.to_string() };
+    Path::new(&t).file_stem().unwrap().to_string_lossy().to_string()
 }

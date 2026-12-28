@@ -1,10 +1,11 @@
 [package]
 name = "seqzarr"
-version = "0.3.0"
+version = "0.5.1"
 edition = "2021"
 description = "Sequencing reads of many samples as one compact, queryable Zarr v3 store"
 readme = "README.md"
-exclude = ["/python", "/tests", "/.github"]
+exclude = ["/python", "/tests", "/.github", "*.docx"]
+repository = "https://github.com/sanchestm/SEQZARR"
 license = "MIT"
 
 [lib]
@@ -24,6 +25,9 @@ serde_json = { version = "1", features = ["preserve_order"] }
 rayon = "1"
 pyo3 = { version = "0.27", features = ["extension-module", "abi3-py311"], optional = true }
 numpy = { version = "0.27", optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+sha2 = "0.10"
+hmac = "0.12"
 
 [profile.release]
 opt-level = 3

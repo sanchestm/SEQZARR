@@ -2,7 +2,6 @@
 from __future__ import annotations
 import asyncio, json
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 import numpy as np
 from zarr.abc.codec import ArrayBytesCodec

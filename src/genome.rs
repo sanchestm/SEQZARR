@@ -26,44 +26,177 @@ impl Bases for Reference {
     }
 }
 
-const PIECE: usize = 1 << 18; // the chunk size of reference/base
+/// Variable sites and genome patches are indexed once per this many bases.
+pub const BLOCK: usize = 1 << 18;
+const PIECE: usize = 1 << 16;
+const NEAR: usize = 512;
+
+/// A sorted list of genome positions with one base each, loaded block by block.
+pub struct Spots {
+    store: Option<Arc<Reader>>,
+    /// Names of the position, base and pointer arrays.
+    names: [&'static str; 3],
+    blocks: Vec<OnceLock<Block>>,
+}
+pub struct Block {
+    pub pos: Vec<u32>,
+    pub base: Vec<u8>,
+    /// First entry at or after every `NEAR`th base of the block.
+    near: Vec<u32>,
+}
+impl Block {
+    fn new(b: usize, pos: Vec<u32>, base: Vec<u8>) -> Self {
+        let mut j = 0;
+        let near = (0..=BLOCK / NEAR)
+            .map(|i| {
+                while j < pos.len() && (pos[j] as usize) < b * BLOCK + i * NEAR {
+                    j += 1
+                }
+                j as u32
+            })
+            .collect();
+        Block { pos, base, near }
+    }
+}
+impl Spots {
+    pub fn none(glen: usize) -> Self {
+        Self::split(glen, &[], &[])
+    }
+    fn split(glen: usize, pos: &[u32], base: &[u8]) -> Self {
+        let at = |b: usize| pos.partition_point(|&p| (p as usize) < b * BLOCK);
+        let one = |b: usize| Block::new(b, pos[at(b)..at(b + 1)].to_vec(), base[at(b)..at(b + 1)].to_vec());
+        Spots {
+            store: None,
+            names: [""; 3],
+            blocks: (0..glen.div_ceil(BLOCK)).map(|b| OnceLock::from(one(b))).collect(),
+        }
+    }
+    pub fn open(glen: usize, z: &Arc<Reader>, names: [&'static str; 3]) -> Self {
+        if !z.has(names[0]) {
+            return Self::none(glen);
+        }
+        if !z.has(names[2]) {
+            // stores before version 0.2 have no block index
+            let n = z.rows(names[0]);
+            return Self::split(glen, &z.u32s(names[0], 0, n), &z.all(names[1]));
+        }
+        Spots { store: Some(z.clone()), names, blocks: (0..glen.div_ceil(BLOCK)).map(|_| OnceLock::new()).collect() }
+    }
+    pub fn block(&self, b: usize) -> &Block {
+        self.blocks[b].get_or_init(|| {
+            let z = self.store.as_ref().unwrap();
+            let p = z.read_alone(self.names[2], b, b + 2);
+            let at = |i: usize| u64::from_le_bytes(p[i * 8..i * 8 + 8].try_into().unwrap()) as usize;
+            let pos = z.read_alone(self.names[0], at(0), at(1));
+            let pos = pos.chunks_exact(4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect();
+            Block::new(b, pos, z.read_alone(self.names[1], at(0), at(1)))
+        })
+    }
+    /// Call `f(position, base)` for every entry in genome range a..b.
+    #[inline]
+    pub fn each(&self, mut a: usize, b: usize, mut f: impl FnMut(usize, u8)) {
+        while a < b {
+            let i = a / BLOCK;
+            let end = ((i + 1) * BLOCK).min(b);
+            let k = self.block(i);
+            let mut j = k.near[a % BLOCK / NEAR] as usize;
+            while j < k.pos.len() && (k.pos[j] as usize) < end {
+                if k.pos[j] as usize >= a {
+                    f(k.pos[j] as usize, k.base[j])
+                }
+                j += 1
+            }
+            a = end
+        }
+    }
+    /// Load the blocks under genome ranges at once. Matters only behind a link.
+    fn warm(&self, blocks: &[usize]) {
+        let Some(z) = self.store.as_ref().filter(|z| z.far.is_some()) else { return };
+        for r in runs(blocks.iter().copied().filter(|&b| self.blocks[b].get().is_none())) {
+            z.warm(&[(self.names[2], r.0, r.1 + 1)]);
+            let p = z.u64s(self.names[2], r.0, r.1 + 1);
+            let (x, y) = (p[0] as usize, *p.last().unwrap() as usize);
+            z.warm(&[(self.names[0], x, y), (self.names[1], x, y)])
+        }
+    }
+}
+/// Neighbouring numbers as (first, last + 1).
+fn runs(v: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
+    let mut o: Vec<(usize, usize)> = vec![];
+    for x in v {
+        match o.last_mut() {
+            Some(l) if l.1 == x => l.1 += 1,
+            _ => o.push((x, x + 1)),
+        }
+    }
+    o
+}
+
 pub struct Genome {
     pub names: Vec<String>,
     /// Offset of each contig, and the total length.
     pub start: Vec<usize>,
     /// Where the cohort's common base differs from the published one.
-    patches: Vec<(u32, u8)>,
+    patches: Spots,
+    /// Where the cohort varies, with the second base.
+    pub sites: Spots,
     store: Option<Arc<Reader>>,
     /// Published base in the low four bits, the cohort's common base in the high four.
     pieces: Vec<OnceLock<Vec<u8>>>,
 }
 impl Genome {
-    pub fn new(names: Vec<String>, start: Vec<usize>, patches: Vec<(u32, u8)>, store: Arc<Reader>) -> Self {
+    pub fn new(names: Vec<String>, start: Vec<usize>, patches: Spots, sites: Spots, store: Arc<Reader>) -> Self {
         let pieces = (0..start.last().unwrap().div_ceil(PIECE)).map(|_| OnceLock::new()).collect();
-        Genome { names, start, patches, store: Some(store), pieces }
+        Genome { names, start, patches, sites, store: Some(store), pieces }
     }
     /// From a genome that is in memory already.
-    pub fn loaded(r: Reference, patches: Vec<(u32, u8)>) -> Self {
-        let mut g = Genome { names: r.names, start: r.start, patches, store: None, pieces: vec![] };
-        g.pieces = r.seq.chunks(PIECE).enumerate().map(|(i, c)| OnceLock::from(g.mix(i, c.to_vec()))).collect();
+    pub fn loaded(r: Reference, patches: Spots, sites: Spots) -> Self {
+        let pieces = r.seq.chunks(PIECE).map(|c| OnceLock::from(c.to_vec())).collect();
+        let mut g = Genome { names: r.names, start: r.start, patches, sites, store: None, pieces: vec![] };
+        let raw: Vec<OnceLock<Vec<u8>>> = pieces;
+        g.pieces =
+            raw.into_iter().enumerate().map(|(i, c)| OnceLock::from(g.mix(i, c.into_inner().unwrap()))).collect();
         g
     }
     fn mix(&self, i: usize, mut b: Vec<u8>) -> Vec<u8> {
         for x in &mut b {
             *x |= *x << 4
         }
-        let (a, e) = (i * PIECE, i * PIECE + b.len());
-        let from = self.patches.partition_point(|p| (p.0 as usize) < a);
-        for &(p, c) in self.patches[from..].iter().take_while(|p| (p.0 as usize) < e) {
-            let x = &mut b[p as usize - a];
+        let a = i * PIECE;
+        self.patches.each(a, a + b.len(), |p, c| {
+            let x = &mut b[p - a];
             *x = *x & 15 | c << 4
-        }
+        });
         b
     }
     fn piece(&self, i: usize) -> &[u8] {
         self.pieces[i].get_or_init(|| {
             let end = ((i + 1) * PIECE).min(self.len());
-            self.mix(i, self.store.as_ref().unwrap().read("reference/base", i * PIECE, end))
+            self.mix(i, self.store.as_ref().unwrap().read_alone("reference/base", i * PIECE, end))
+        })
+    }
+    /// Fetch what lies under these genome ranges in as few round trips as possible. Local stores skip it.
+    pub fn warm(&self, ranges: impl Iterator<Item = (usize, usize)>, bases: bool) {
+        let far = |z: &Option<Arc<Reader>>| z.as_ref().is_some_and(|z| z.far.is_some());
+        if !far(&self.store) && !far(&self.sites.store) {
+            return;
+        }
+        let mut p: Vec<usize> =
+            ranges.filter(|r| r.0 < r.1).flat_map(|(a, b)| a / PIECE..=(b.min(self.len()) - 1) / PIECE).collect();
+        p.sort_unstable();
+        p.dedup();
+        let mut b: Vec<usize> = p.iter().map(|x| x * PIECE / BLOCK).collect();
+        b.dedup();
+        std::thread::scope(|s| {
+            s.spawn(|| self.sites.warm(&b));
+            s.spawn(|| self.patches.warm(&b));
+            if let Some(z) = self.store.as_ref().filter(|_| bases) {
+                let r: Vec<_> = runs(p.into_iter().filter(|&i| self.pieces[i].get().is_none()))
+                    .into_iter()
+                    .map(|(x, y)| ("reference/base", x * PIECE, y * PIECE))
+                    .collect();
+                z.warm(&r)
+            }
         })
     }
     #[allow(clippy::len_without_is_empty)]

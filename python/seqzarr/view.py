@@ -3,9 +3,14 @@
 Everything is lazy. `.sel(sample=..., contig=..., pos=slice(...))` finds the rows through the store's index, and data is read
 only when values are needed.
 """
+import builtins
 import json
 import os
 import re
+import sys
+import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, wait
 from functools import cached_property
 from pathlib import Path
 
@@ -28,38 +33,43 @@ GROUPS = ("reads", "alleles", "coverage")
 class Store:
     """What the view knows about a store without reading data. The Rust reader opens on first use, and again after pickling."""
 
-    def __init__(self, path, fasta=None):
-        self.path, self.fasta = os.path.abspath(os.fspath(path)), None if fasta is None else os.fspath(fasta)
-        meta = json.loads((Path(self.path) / "zarr.json").read_text())
+    def __init__(self, path, fasta=None, options=None):
+        path = os.fspath(path)
+        self.remote = "://" in path
+        self.path, self.fasta, self.options = path if self.remote else os.path.abspath(path), None if fasta is None else os.fspath(fasta), options
+        meta = json.loads(self.core.meta())
         self.arrays = {k: v for k, v in meta["consolidated_metadata"]["metadata"].items() if v["node_type"] == "array"}
         self.info = m = meta["attributes"]["seqzarr"]
         if m["layout"] != "short":
-            raise ValueError(f"{self.path} is not a SeqZarr read store; open it with xr.open_zarr")
+            raise ValueError(f"{self.name} is not a SeqZarr read store; open it with xr.open_zarr")
         self.samples, self.window = m["samples"], m["window"]
+        self.selection = m.get("selection")  # set when this is a saved part of a larger store
         self.contigs = [c["name"] for c in m["contigs"]]
         self.lengths = [c["length"] for c in m["contigs"]]
-        # windows are numbered through the genome, contig by contig; one last window holds reads without a position
         self.recent = {}  # last allele counts
+        # windows are numbered through the genome, contig by contig; one last window holds reads without a position
         self.first_window = np.cumsum([0] + [-(-n // self.window) for n in self.lengths])
+        self.n_reads = self.arrays["reads/mapq"]["shape"][0]
+        self.id = (m["integrity"]["content_id"], None if self.selection is None else self.path)
+
+    @property
+    def name(self):
+        """The path without the query of a link, which may hold a signature."""
+        return self.path.split("?")[0] if self.remote else self.path
 
     def __getstate__(self):
-        return {"path": self.path, "fasta": self.fasta}
+        return {"path": self.path, "fasta": self.fasta, "options": self.options}
 
     def __setstate__(self, s):
         self.__init__(**s)
 
     @cached_property
     def core(self):
-        return _core.Cohort(self.path, self.fasta)
+        return _core.Cohort(self.path, self.fasta, self.options)
 
     @cached_property
     def original(self):
-        return _core.Cohort(self.path, self.fasta, True)
-
-    @cached_property
-    def read_ptr(self):
-        n = self.arrays["index/read_ptr"]["shape"][0]
-        return self.raw("index/read_ptr", [(0, n)]).astype(np.int64)
+        return self.core.as_sequenced()
 
     @cached_property
     def cigars(self):
@@ -76,6 +86,17 @@ def _ranges(rows):
     if len(rows) == 0:
         return []
     cut = np.flatnonzero(np.diff(rows) != 1) + 1
+    return list(zip(rows[np.r_[0, cut]].tolist(), (rows[np.r_[cut - 1, len(rows) - 1]] + 1).tolist()))
+
+
+def _spans(rows, gap=4096):
+    """Rows as a list of (start, stop), with gaps shorter than a chunk filled in: reading them costs nothing extra."""
+    if isinstance(rows, slice):
+        return [(rows.start, rows.stop)] if rows.start < rows.stop else []
+    if len(rows) == 0:
+        return []
+    rows = rows if (np.diff(rows) > 0).all() else np.unique(rows)
+    cut = np.flatnonzero(np.diff(rows) > gap) + 1
     return list(zip(rows[np.r_[0, cut]].tolist(), (rows[np.r_[cut - 1, len(rows) - 1]] + 1).tolist()))
 
 
@@ -138,13 +159,26 @@ class Column(BackendArray):
             return s.raw("corrections/count", ranges) > 0
         if k == "constant":
             return np.full(sum(b - a for a, b in ranges), self.name, self.dtype)
-        # sample and contig follow from the row number
-        rows = np.concatenate([np.arange(a, b) for a, b in ranges])
-        cell = np.searchsorted(s.read_ptr, rows, side="right") - 1
+        window, sample = s.core.locate(ranges)
         if k == "sample":
-            return np.array(s.samples, dtype=object)[cell % len(s.samples)]
+            return np.array(s.samples, dtype=object)[sample]
         names = np.array([*s.contigs, "*"], dtype=object)
-        return names[np.searchsorted(s.first_window, cell // len(s.samples), side="right") - 1]
+        return names[np.searchsorted(s.first_window, window, side="right") - 1]
+
+
+class Coverage(BackendArray):
+    """[window, sample] number of reads, from the index of the store."""
+
+    def __init__(self, store, shape):
+        self.store, self.shape, self.dtype = store, shape, np.dtype("int64")
+
+    def __getitem__(self, key):
+        return indexing.explicit_indexing_adapter(key, self.shape, indexing.IndexingSupport.OUTER, self._get)
+
+    def _get(self, key):
+        w = np.arange(self.shape[0])[key[0]]
+        out = self.store.core.n_reads(np.atleast_1d(w).tolist())
+        return out[0][key[1]] if w.ndim == 0 else out[:, key[1]]
 
 
 class Alleles(BackendArray):
@@ -190,6 +224,9 @@ class Preview(indexing.LazilyIndexedArray):
 
     def _repr_inline_(self, max_width):
         n = self.shape[0] if self.ndim else 0
+        source = self.array
+        if n and getattr(source, "kind", "") == "pos" and source.store.remote:
+            return "..."  # printing a dataset should not start downloads
         if n == 0:
             return "" if self.ndim else str(np.asarray(self.get_duck_array()))
         ends = [np.asarray(self[indexing.BasicIndexer((slice(i, i + 1),))].get_duck_array())[0] for i in (0, n - 1)]
@@ -236,7 +273,7 @@ class ReadIndex(Index):
         return len(self.rows) if isinstance(self.rows, np.ndarray) else self.rows.stop - self.rows.start
 
     def create_variables(self, variables=None):
-        n = int(self.store.read_ptr[-1])
+        n = self.store.n_reads
         make = {"sample": ("sample", object, {}), "contig": ("contig", object, {}),
                 "pos": ("pos", "int32", {"long_name": "first aligned base, 0-based", "missing_value": -1})}
         out = {}
@@ -274,41 +311,21 @@ class ReadIndex(Index):
 
     def ranges(self, sample=None, contig=None, pos=None, overlap=False):
         """Row ranges in the store that match the labels."""
-        s, ns = self.store, len(self.store.samples)
-        who = list(range(ns)) if sample is None else _names(sample, s.samples, "sample")
-        unplaced = False
-        if contig is None:
-            where = list(range(len(s.contigs)))
-            if pos is not None and len(where) > 1:
-                used = [t for t in where if s.read_ptr[s.first_window[t] * ns] < s.read_ptr[s.first_window[t + 1] * ns]]
-                if len(used) > 1:
-                    raise KeyError("this store has several contigs: select contig=... together with pos")
-                where = used
-            unplaced = pos is None
-        else:
-            where = _names(contig, [*s.contigs, "*"], "contig")
-            unplaced = len(s.contigs) in where
-            where = [t for t in where if t < len(s.contigs)]
-        a, b = (0, 2**62) if pos is None else _bounds(pos)
+        s, within = self.store, _spans(self.rows)
         if sample is None and contig is None and pos is None:
-            return [(0, int(s.read_ptr[-1]))]
-        out = []
-        for t in where:
-            if pos is None:  # whole contig: the index alone answers this
-                w = np.arange(s.first_window[t], s.first_window[t + 1])
-                out += self._cells(w, who)
-            else:
-                out += s.core.find_rows(t, a, min(b, s.lengths[t]), who, overlap)
-        if unplaced:
-            out += self._cells(np.array([s.first_window[-1]]), who)
-        return out
+            return [(0, s.n_reads)]
+        who = list(range(len(s.samples))) if sample is None else _names(sample, s.samples, "sample")
+        where = list(range(len(s.contigs) + 1)) if contig is None else _names(contig, [*s.contigs, "*"], "contig")
+        if pos is not None:
+            where = [t for t in where if t < len(s.contigs)]
+            if contig is None and len(where) > 1:
+                where = s.core.contigs_of_rows(within)
+                if len(where) > 1:
+                    raise KeyError("this store has several contigs: select contig=... together with pos")
+        return s.core.select(where, None if pos is None else _bounds(pos), who, overlap, within)
 
     def _cells(self, windows, who):
-        p, ns = self.store.read_ptr, len(self.store.samples)
-        if len(who) == ns:
-            return [(int(p[windows[0] * ns]), int(p[(windows[-1] + 1) * ns]))] if len(windows) else []
-        c = (windows[:, None] * ns + np.array(who, dtype=np.int64)[None, :]).ravel()
-        return [(a, b) for a, b in zip(p[c].tolist(), p[c + 1].tolist()) if a < b]
+        return self.store.core.cell_rows(np.asarray(windows).tolist(), list(who))
 
     def locate(self, ranges):
         """Positions in this selection of the rows inside `ranges`."""
@@ -333,7 +350,7 @@ class ReadIndex(Index):
         return IndexSelResult({self.dim: self.locate(self.ranges(**{self.names[k]: v for k, v in labels.items()}))})
 
     def equals(self, other, **kwargs):
-        if not isinstance(other, ReadIndex) or other.store.path != self.store.path or len(self) != len(other):
+        if not isinstance(other, ReadIndex) or other.store.id != self.store.id or len(self) != len(other):
             return False
         whole = (isinstance(x.rows, slice) for x in (self, other))
         return self.rows == other.rows if all(whole) else np.array_equal(self.numbers(), other.numbers())
@@ -343,7 +360,7 @@ class ReadIndex(Index):
 
     @classmethod
     def concat(cls, indexes, dim, positions=None):
-        if len({x.store.path for x in indexes}) > 1:
+        if len({x.store.id for x in indexes}) > 1:
             raise ValueError("reads of different stores: drop the coordinates sample, contig and pos before joining them")
         rows = np.concatenate([x.numbers() for x in indexes])
         if positions is not None:
@@ -403,12 +420,12 @@ class GenomeIndex(Index):
 
 def _attrs(s):
     c = s.info["base_correction"]
-    return {"source": s.path, "content_id": s.info["integrity"]["content_id"], "quality_policy": s.info["quality_policy"],
+    return {"source": s.name, "content_id": s.info["integrity"]["content_id"], "quality_policy": s.info["quality_policy"],
             "base_correction": f"minimum probability {c['min_probability']}" if c else "none"}
 
 
 def _reads(s):
-    n = s.arrays["reads/mapq"]["shape"][0]
+    n = s.n_reads
     cycles = s.arrays["reads/qual"]["shape"][1]
     v = {}
 
@@ -426,7 +443,8 @@ def _reads(s):
     if s.info["quality_policy"] != "exact":
         note = "reduced when stored, so read averages mean little: convert with mode='lossless' to analyse qualities"
         if s.info["quality_policy"].startswith(("auto", "sites")):
-            note = "37 stands for any unremarkable quality; exact at variable sites and mismatches. " + note
+            usual = " or ".join(map(str, sorted(set(s.info.get("usual_quality") or [37]))))
+            note = f"{usual} stands for any unremarkable quality; exact at variable sites and mismatches. " + note
         v["qual"].attrs["note"] = note
     add("ref_pos", "ref_pos", "int32", both, long_name="genome position of each base, 0-based; -1 for clipped and inserted bases", missing_value=-1)
     add("reverse", "reverse", bool, long_name="read lies on the reverse strand, so its bases are the complement of the genome's")
@@ -450,10 +468,19 @@ def _reads(s):
     index = ReadIndex(s, slice(0, n))
     coords = xr.Coordinates(index.create_variables(), indexes=dict.fromkeys(("sample", "contig", "pos"), index))
     ds = xr.Dataset(v, coords=coords, attrs=_attrs(s))
+    if s.selection is not None:
+        # a saved part of a larger store: show the rows and columns that were saved
+        ds = ds[[c for c in ds.data_vars if c in s.selection["columns"]]]
+        r = s.raw("selection/rows", [(0, s.arrays["selection/rows"]["shape"][0])]).astype(np.int64).reshape(-1, 2)
+        one = len(r) == 1
+        ds = ds.isel(read=slice(int(r[0, 0]), int(r[0, 1])) if one else np.concatenate([np.arange(a, b) for a, b in r] or [np.zeros(0, np.int64)]))
+        ds.attrs["selected_from"] = s.selection["source"]
     return ds.assign_coords(cycle=("cycle", np.arange(cycles, dtype=np.int32), {"long_name": "base number within the read, 0 = first base sequenced"}))
 
 
 def _alleles(s, min_quality, min_mapq):
+    if s.selection is not None:
+        raise ValueError("a saved selection holds reads only: open the group 'alleles' from the whole store")
     if "consensus/variable_position" not in s.arrays:
         raise ValueError("this store does not know which positions vary: convert it with the default mode, or qual='auto'")
     n, ns = s.arrays["consensus/variable_position"]["shape"][0], len(s.samples)
@@ -481,41 +508,74 @@ def _alleles(s, min_quality, min_mapq):
 def _coverage(s):
     ns = len(s.samples)
     nw = s.first_window[-1]
-    count = np.diff(s.read_ptr)[: nw * ns].reshape(nw, ns)
     contig = np.repeat(np.arange(len(s.contigs)), np.diff(s.first_window))
     start = ((np.arange(nw) - s.first_window[contig]) * s.window).astype(np.int64)
     index = GenomeIndex("window", s.contigs, contig, start, ("contig", "start"))
     coords = xr.Coordinates(index.create_variables(), indexes=dict.fromkeys(("contig", "start"), index))
-    ds = xr.Dataset({"n_reads": (("window", "sample"), count, {"long_name": "reads that start in the window"})}, coords=coords,
+    ds = xr.Dataset({"n_reads": (("window", "sample"), indexing.LazilyIndexedArray(Coverage(s, (nw, ns))), {"long_name": "reads that start in the window"})}, coords=coords,
                     attrs={**_attrs(s), "window_size": s.window})
     ds["start"].attrs["long_name"] = "first base of the window, 0-based"
     return ds.assign_coords(sample=("sample", s.samples))
 
 
+def _options(path, storage_options, cache_dir, cache_mb):
+    """Settings for stores behind a link, as plain text for the Rust reader. None for local paths."""
+    path = os.fspath(path)
+    if "://" not in path:
+        if storage_options or cache_dir:
+            raise ValueError("storage_options and cache_dir are for links; this is a local path")
+        return None
+    o = dict(storage_options or {})
+    out = {f"header:{k}": str(v) for k, v in (o.pop("headers", None) or {}).items()}
+    if o.pop("anon", False):
+        out["key"] = ""
+    for k in ("key", "secret", "token", "region", "endpoint"):
+        if o.get(k) is not None:
+            out[k] = str(o.pop(k))
+    if o:
+        raise ValueError(f"unknown storage_options: {', '.join(o)}; use anon, key, secret, token, region, endpoint or headers")
+    if cache_dir is not None:
+        out["cache_dir"] = os.path.abspath(os.path.expanduser(os.fspath(cache_dir)))
+    out["cache_bytes"] = str(int(cache_mb * 1e6))
+    return out
+
+
 class SeqZarrBackend(BackendEntrypoint):
     description = "Sequencing reads of many samples in a SeqZarr store"
     supports_groups = True
-    open_dataset_parameters = ("filename_or_obj", "drop_variables", "group", "fasta", "min_quality", "min_mapq")
+    open_dataset_parameters = ("filename_or_obj", "drop_variables", "group", "fasta", "min_quality", "min_mapq", "storage_options",
+                               "cache_dir", "cache_mb")
 
-    def open_dataset(self, filename_or_obj, *, drop_variables=None, group=None, fasta=None, min_quality=20, min_mapq=20):
-        s, group = Store(filename_or_obj, fasta), (group or "reads").strip("/")
+    def open_dataset(self, filename_or_obj, *, drop_variables=None, group=None, fasta=None, min_quality=20, min_mapq=20,
+                     storage_options=None, cache_dir=None, cache_mb=256):
+        group = (group or "reads").strip("/")
         if group not in GROUPS:
             raise ValueError(f"group must be one of {', '.join(GROUPS)}; the raw arrays are in xr.open_zarr(STORE, group=...)")
+        s = Store(filename_or_obj, fasta, _options(filename_or_obj, storage_options, cache_dir, cache_mb))
         ds = _reads(s) if group == "reads" else _coverage(s) if group == "coverage" else _alleles(s, min_quality, min_mapq)
         return ds.drop_vars(drop_variables, errors="ignore") if drop_variables else ds
 
     def guess_can_open(self, filename_or_obj):
         try:
-            a = json.loads((Path(filename_or_obj) / "zarr.json").read_text())["attributes"]
+            path = Path(filename_or_obj)
+            if path.suffix == ".zip" and path.is_file():
+                with zipfile.ZipFile(path) as z:
+                    root = min((n for n in z.namelist() if n == "zarr.json" or n.endswith("/zarr.json")), key=len)
+                    a = json.loads(z.read(root))["attributes"]
+            else:
+                a = json.loads((path / "zarr.json").read_text())["attributes"]
             return a.get("seqzarr", {}).get("layout") == "short"
-        except (OSError, TypeError, ValueError, KeyError):
+        except (OSError, TypeError, ValueError, KeyError, zipfile.BadZipFile):
             return False
 
-    def open_groups_as_dict(self, filename_or_obj, *, drop_variables=None, fasta=None, min_quality=20, min_mapq=20):
-        s = Store(filename_or_obj, fasta)
-        o = {"/": xr.Dataset(attrs=_attrs(s)), "/reads": _reads(s), "/coverage": _coverage(s)}
-        if "consensus/variable_position" in s.arrays:
-            o["/alleles"] = _alleles(s, min_quality, min_mapq)
+    def open_groups_as_dict(self, filename_or_obj, *, drop_variables=None, fasta=None, min_quality=20, min_mapq=20,
+                            storage_options=None, cache_dir=None, cache_mb=256):
+        s = Store(filename_or_obj, fasta, _options(filename_or_obj, storage_options, cache_dir, cache_mb))
+        o = {"/": xr.Dataset(attrs=_attrs(s)), "/reads": _reads(s)}
+        if s.selection is None:
+            o["/coverage"] = _coverage(s)
+            if "consensus/variable_position" in s.arrays:
+                o["/alleles"] = _alleles(s, min_quality, min_mapq)
         return {k: d.drop_vars(drop_variables, errors="ignore") if drop_variables else d for k, d in o.items()}
 
     def open_datatree(self, filename_or_obj, **kwargs):
@@ -525,8 +585,14 @@ class SeqZarrBackend(BackendEntrypoint):
 def open(path, group="reads", **kwargs):
     """Open a store as a lazy xarray Dataset. Short for xr.open_dataset(path, engine="seqzarr", group=group).
 
+    path: a folder or a packed .zarr.zip, or a link to either: https://..., s3://bucket/path or gs://bucket/path. A signed link
+          opens one file, so it needs a packed store. Behind a link only metadata is read now; later steps fetch just the chunks
+          they need.
     group: "reads" (one row per read), "alleles" (variant x sample counts) or "coverage" (window x sample read counts).
-    fasta: needed only for stores written with an external reference.
+    fasta: a local genome. Needed for stores written without one; for links it also saves downloading the genome.
+    storage_options: for private links: key, secret, token, region, endpoint, headers, or anon=True. For s3:// your usual AWS
+          credentials are found by themselves.
+    cache_dir: a folder that keeps downloaded chunks for later sessions. cache_mb: memory for them (default 256).
     """
     return xr.open_dataset(path, engine="seqzarr", group=group, **kwargs)
 
@@ -537,6 +603,30 @@ def region(ds, window, sample=None):
     s = index.store
     who = range(len(s.samples)) if sample is None else _names(sample, s.samples, "sample") if isinstance(sample, str) else [int(sample)]
     return ds.isel(read=index.locate(index._cells(np.array([window]), list(who))))
+
+
+def _reads_columns(s):
+    """Columns that Rust knows how to fetch."""
+    tags = {f"tag_{t[i:i + 2]}" for t in s.info["tag_sets"] for i in range(0, len(t), 3)}
+    return tags | {"sequence", "seq", "seq_original", "qual", "ref_pos", "reverse", "flag", "mapq", "end", "cigar", "mate_fwd", "length",
+                   "corrected", "n_corrected"}
+
+
+def _free_memory():
+    """Bytes of memory that are free, or None when the system does not say."""
+    try:
+        with builtins.open("/proc/meminfo") as f:
+            return next(int(x.split()[1]) * 1024 for x in f if x.startswith("MemAvailable"))
+    except (OSError, StopIteration):
+        try:
+            return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError, AttributeError):
+            return None
+
+
+def _memory(v, name=""):
+    """Bytes a column takes in memory. Python text costs more than its pointers."""
+    return v.size * 160 if name == "sequence" else v.nbytes
 
 
 @xr.register_dataset_accessor("seqzarr")
@@ -583,6 +673,160 @@ class Accessor:
             at = slice(int(at[0]), int(at[-1]) + 1)
         ds = ds.isel({ds[start].dims[0]: at})
         return ds if sample is None else ds.sel(sample=sample)
+
+    def _ranges(self):
+        rows = self._index.rows
+        if isinstance(rows, slice):
+            return [(rows.start, rows.stop)] if rows.start < rows.stop else []
+        if len(rows) > 1 and (np.diff(rows) <= 0).any():
+            rows = np.unique(rows)
+        return _ranges(rows)
+
+    def _columns(self):
+        known = _reads_columns(self._index.store)
+        return [c for c in self._ds.data_vars if c in known]
+
+    def header(self, sample):
+        """BAM header of one sample, as text."""
+        s = self._index.store
+        return s.core.header(_names(sample, s.samples, "sample")[0])
+
+    def info(self):
+        """Facts about the whole store, from its metadata."""
+        s = self._index.store
+        size = s.info["integrity"].get("sizes")
+        c = s.info["base_correction"]
+        out = {"source": s.name, "samples": len(s.samples), "reads": s.n_reads, "contigs": len(s.contigs), "genome_bases": sum(s.lengths),
+               "read_length": s.info["read_length"] or f"up to {s.arrays['reads/qual']['shape'][1]}",
+               "size_MB": round(sum(size.values()) / 1e6, 2) if size else None, "qualities": s.info["quality_policy"],
+               "error_correction": f"probability >= {c['min_probability']}" if c else "none", "read_names": s.info["read_names"],
+               "dropped_tags": ", ".join(s.info["dropped_tags"]) or "none", "content_id": s.info["integrity"]["content_id"][:16]}
+        if s.selection is not None:
+            out["selected_from"], out["reads"] = s.selection["source"], s.selection["reads"]
+        return pd.Series(out, name="store")
+
+    def estimate(self):
+        """About how much each column of this selection needs to download and to hold in memory, in MB.
+
+        The total is smaller than the sum, because columns share data. Costs a few small requests, no reads.
+        """
+        columns = [c for c in self._ds.coords if self._index.names.get(c) == "pos"] + self._columns()
+        got = self._index.store.core.estimate(self._ranges(), columns)  # by column; anything unknown to it counts as pos
+        if got is None:
+            raise ValueError("this store was made by an older version and lists no file sizes")
+        shared, rows = {}, {}
+        for name, arrays in got:
+            rows[name] = (sum(b for _, b in arrays) / 1e6, _memory(self._ds[name], name) / 1e6)
+            shared.update(arrays)
+        rows["TOTAL"] = (sum(shared.values()) / 1e6, sum(m for _, m in rows.values()))
+        return pd.DataFrame.from_dict(rows, orient="index", columns=["download_MB", "memory_MB"]).round(3)
+
+    @property
+    def traffic(self):
+        """What this store has downloaded so far."""
+        t = self._index.store.core.traffic()
+        return {"requests": 0, "MB": 0.0} if t is None else {"requests": t[0], "MB": round(t[1] / 1e6, 3)}
+
+    def filter(self, min_mapq=None, min_quality=None, mapped=None, primary=None, duplicates=None):
+        """Keep reads that pass every limit given. Only the columns needed to decide are fetched.
+
+        min_mapq: mapping quality at least this. min_quality: mean base quality at least this (use a lossless store).
+        mapped, primary: True keeps only such reads. duplicates: False drops reads marked as duplicates.
+        """
+        ds = self._ds
+        dim = self._index.dim
+        keep = np.ones(ds.sizes[dim], bool)
+        bits = (4 if mapped else 0) | (0x900 if primary else 0) | (0x400 if duplicates is False else 0)
+        if min_mapq is not None:
+            keep &= ds["mapq"].values >= min_mapq
+        if bits:
+            keep &= ds["flag"].values & bits == 0
+        if not keep.all():
+            ds = ds.isel({dim: np.flatnonzero(keep)})
+        if min_quality is not None:
+            good = []
+            for i in range(0, ds.sizes[dim], 200_000):  # in pieces, because qualities are large
+                q = ds["qual"].isel({dim: slice(i, i + 200_000)}).copy(deep=False).values
+                there = q != 255
+                good.append(np.where(there, q, 0).sum(1, dtype=np.int64) >= min_quality * np.maximum(there.sum(1), 1))
+            good = np.concatenate(good) if good else np.zeros(0, bool)
+            if not good.all():
+                ds = ds.isel({dim: np.flatnonzero(good)})
+        return ds
+
+    def load(self):
+        """Fetch this selection into memory, all columns side by side. Refuses when it cannot fit."""
+        free = _free_memory()
+        need = sum(_memory(self._ds[c], c) for c in self._ds.data_vars)
+        if free and need > 0.8 * free:
+            raise MemoryError(f"this selection needs {need / 1e9:.1f} GB and {free / 1e9:.1f} GB are free: select fewer columns or "
+                              "reads, save it with .seqzarr.download(FOLDER), or go through .seqzarr.batches()")
+        ds = self._ds.copy()
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda v: v.load(), ds.variables.values()))
+        return ds
+
+    def batches(self, max_mb=500):
+        """Go through a selection that does not fit in memory: loaded pieces of about `max_mb` MB, in order."""
+        ds, dim = self._ds, self._index.dim
+        n = ds.sizes[dim]
+        per = max(sum(_memory(ds[c], c) for c in ds.data_vars) / max(n, 1), 1)
+        step = max(int(max_mb * 1e6 / per), 1)
+        for i in range(0, n, step):
+            yield ds.isel({dim: slice(i, i + step)}).seqzarr.load()
+
+    def download(self, folder, bam=False, overwrite=False, progress=True):
+        """Save this selection as a small store on disk and open it. It works offline and need not fit in memory.
+
+        The compressed chunks under the selection are copied as they are, in order and a few at a time; only the columns of
+        this dataset are included. bam=True adds what .seqzarr.to_bam() needs. An interrupted download continues when it is
+        started again with the same folder.
+        """
+        s, folder = self._index.store, os.path.abspath(os.fspath(folder))
+        if os.path.exists(folder):
+            if not overwrite:
+                raise FileExistsError(f"{folder} exists; pass overwrite=True to replace it")
+            if folder == s.path:
+                raise ValueError("cannot replace a store with a part of itself")
+        started, last, stop = time.monotonic(), [0.0], []
+
+        def tell(done, total):
+            now = time.monotonic()
+            if stop:
+                raise KeyboardInterrupt
+            if progress and (now - last[0] > 0.5 or done == total):
+                last[0] = now
+                print(f"\rsaving {done / total:4.0%}, {now - started:.0f} s", end="\n" if done == total else "", file=sys.stderr, flush=True)
+        with ThreadPoolExecutor(1) as pool:  # beside the main thread, so that Ctrl-C works
+            job = pool.submit(_core.save_rows, s.path, s.fasta, s.options, self._ranges(), self._columns(), bam, folder, tell)
+            try:
+                while not wait([job], 0.2).done:
+                    pass
+            except KeyboardInterrupt:
+                stop.append(True)
+                raise
+        job.result()
+        return open(folder, **({"fasta": s.fasta} if s.fasta and s.info["reference"] != "embedded" else {}))
+
+    def to_bam(self, path):
+        """Write these reads as BAM: one file for one sample, or a folder with one file per sample."""
+        s = self._index.store
+        if s.selection is not None and not s.selection["bam"]:
+            raise ValueError("this selection was saved without BAM data: download it with bam=True, or use the whole store")
+        ranges = self._ranges()
+        who, parts = [], {}
+        for a, b in ranges:
+            sample = s.core.locate([(a, b)])[1]
+            cut = np.r_[0, np.flatnonzero(np.diff(sample)) + 1, len(sample)]
+            for i, j in zip(cut[:-1].tolist(), cut[1:].tolist()):
+                parts.setdefault(int(sample[i]), []).append((a + i, a + j))
+        who = sorted(parts)
+        if len(who) == 1:
+            s.core.export_rows(parts[who[0]], who[0], os.fspath(path))
+        else:
+            os.makedirs(path, exist_ok=True)
+            for k in who:
+                s.core.export_rows(parts[k], k, os.path.join(path, f"{s.samples[k]}.bam"))
 
     def describe(self):
         """What every coordinate and column means, as a table."""
