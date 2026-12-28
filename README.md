@@ -27,6 +27,9 @@ import seqzarr
 import xarray as xr
 
 seqzarr.convert("rats.zarr", "genome.fa", ["rat1.bam", "rat2.bam"], mode="lossless")
+# or from paired FASTQ, without an aligner:
+seqzarr.ingest("rats.zarr", "genome.fa", {"rat1": ("rat1_R1.fq.gz", "rat1_R2.fq.gz"),
+                                          "rat2": ("rat2_R1.fq.gz", "rat2_R2.fq.gz")}, mode="lossless")
 
 ds = xr.open_dataset("rats.zarr")          # one row per read; the engine is found by itself, nothing is loaded yet
 r = ds.sel(sample="rat1", contig="chr1", pos=slice(4_000_000, 4_010_000))   # reads that start there
@@ -34,16 +37,19 @@ r = ds.seqzarr.region("chr1:4,000,001-4,010,000", sample=["rat1", "rat2"])  # re
 r.seq.values, r.qual.values                # bases as 0-4 = A C G T N, and qualities, in sequencing order
 r.mapq.groupby("sample").mean()            # ordinary xarray from here on
 
-a = xr.open_dataset("rats.zarr", group="alleles")    # variant x sample read counts, computed on demand
+seqzarr.export("rats.zarr", "rat1_again.bam", "rat1")   # back to BAM
+seqzarr.find("rats.zarr", "ACGTTGCA...")             # where a sequence occurs and which samples cover it
+
+# a smaller, lossy store that also knows where the samples differ, which allele counts need
+seqzarr.convert("small.zarr", "genome.fa", ["rat1.bam", "rat2.bam"], qual="auto")
+a = xr.open_dataset("small.zarr", group="alleles")   # variant x sample read counts, computed on demand
 a.second_count.sel(variant="chr1:4000123")
 xr.align(a, genotypes, join="inner")                 # lines up with any table that has variant and sample names
-
-seqzarr.export("rats.zarr", "rat1.bam", "rat1")      # back to BAM
-seqzarr.counts("rats.zarr", "counts.zarr")           # allele counts; xr.open_zarr() reads them without this package
-seqzarr.find("rats.zarr", "ACGTTGCA...")             # where a sequence occurs and which samples cover it
+seqzarr.counts("small.zarr", "counts.zarr")          # allele counts; xr.open_zarr() reads them without this package
 ```
 
-The same on the shell: `seqzarr convert OUT.zarr REF.fa A.bam B.bam --lossless`. Run `seqzarr` alone for all commands.
+The same on the shell: `seqzarr convert OUT.zarr REF.fa A.bam B.bam --lossless` and
+`seqzarr ingest OUT.zarr REF.fa rat1 R1.fq.gz R2.fq.gz rat2 R1.fq.gz R2.fq.gz --lossless`. Run `seqzarr` alone for all commands.
 
 ## Working in xarray
 
@@ -101,7 +107,7 @@ When a selection does not fit in memory:
 
 ```python
 part = r.seqzarr.download("part.zarr")                       # save it on disk, then use it offline like any store
-r.seqzarr.download("part.zarr", bam=True).seqzarr.to_bam("out")   # with everything needed to write BAMs
+r.seqzarr.download("part_bam.zarr", bam=True).seqzarr.to_bam("out")   # with everything needed to write BAMs
 for piece in r.seqzarr.batches(max_mb=500):                  # or go through it in pieces, keeping nothing
     ...
 ```
@@ -208,7 +214,9 @@ BAM is still faster for one whole sample and for regions of a few kilobases.
 ```
 cargo test --release
 pip install ".[test]" && pytest
-cargo run --release --example simcohort     # and the other tools that made the published measurements
+cargo run --release --example simcohort -- ref.fa quals.fq.gz outdir 64 0.5   # simulated FASTQ of 64 samples at 0.5x
 ```
+
+The other programs in `examples/` made the published measurements; the first lines of each say how to run it.
 
 The layout is described in [docs/FORMAT.md](https://github.com/sanchestm/SEQZARR/blob/main/docs/FORMAT.md). Released under the MIT license.

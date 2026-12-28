@@ -1,3 +1,4 @@
+// qfast reads.fq.gz...
 // size and single-thread decode speed: slow model against rANS, per chunk size
 use seqzarr::{codec::*, rans::*};
 use std::{

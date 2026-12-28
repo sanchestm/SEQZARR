@@ -88,7 +88,7 @@ impl Cm {
             for i in 0..N {
                 x[i] = self.st.0[(self.t[i][sl[i] | node].0 >> 20) as usize] as i32
             }
-            if self.ml > 0 && (pred >> k | 1 << (1 - k) as u32 >> 0) != 0 && (k == 1 || pred >> 1 == node as u32 & 1) {
+            if self.ml > 0 && (k == 1 || pred >> 1 == node as u32 & 1) {
                 let e = pred >> k & 1;
                 let m = (self.ml.min(32) * 40) as i32;
                 x[N] = if e == 1 { m } else { -m }
@@ -110,7 +110,7 @@ impl Cm {
             if n >= o {
                 let ctx = self.rh >> (64 - 2 * o); // revcomp of the last o bases
                 let c = 3 - self.hist[n - o];
-                let q = slot(o, rev(ctx, o));
+                let q = slot(o, ctx);
                 let hb = (c >> 1) as u32;
                 self.t[i][q | 1].update(hb, if o < 12 { 1000 } else { 30 });
                 self.t[i][q | 2 | hb as usize].update((c & 1) as u32, if o < 12 { 1000 } else { 30 })
@@ -138,10 +138,6 @@ impl Cm {
         }
         self.last[hh] = self.hist.len() as u32;
     }
-}
-#[inline(always)]
-fn rev(c: u64, _o: usize) -> u64 {
-    c
 }
 // closed syncmers of canonical k-mers
 fn syncmers(s: &[u8], k: usize, sm: usize, mut f: impl FnMut(usize, u64, bool)) {

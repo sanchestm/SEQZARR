@@ -1,3 +1,5 @@
+// Speed and accuracy of read placement. Read names carry the true 0-based genome offsets of both mates: NAME_POS1_POS2.
+// mapbench ref.fa r1.fq r2.fq
 use seqzarr::{map::*, store::Reference};
 use std::{path::Path, time::Instant};
 fn fq(p: &str) -> Vec<(String, Vec<u8>)> {

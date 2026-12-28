@@ -1,3 +1,4 @@
+// qualbench reads.fq.gz...
 // Real quality strings: bits per base for the qual codec in 16,384-read chunks.
 use seqzarr::codec::*;
 use std::io::{BufRead, BufReader};

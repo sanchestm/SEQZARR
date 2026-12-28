@@ -12,6 +12,7 @@
   that is another value; `usual_quality` in the metadata lists it per sample.
 - Stores written in a later format version are refused with a message. Versions up to 0.5.0 do not check this.
 - `pip install git+https://github.com/sanchestm/SEQZARR` works without installing Rust first, and the code builds for Windows.
+- README: FASTQ import added to the quick start, and the examples for allele counts and for saving BAMs corrected.
 - The store format did not change.
 
 ## 0.5.0
