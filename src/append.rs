@@ -1,7 +1,12 @@
 //! Adding samples to a store. The new samples become a batch: a complete set of arrays in `batches/` inside the store.
 //! Nothing that is stored already is changed. The root metadata comes last and in one step, so an append that is
 //! interrupted leaves the store as it was.
-use crate::{convert::*, ingest::ingest, joined::Joined, zarr::*};
+use crate::{
+    convert::*,
+    ingest::{ingest, Files},
+    joined::Joined,
+    zarr::*,
+};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -23,14 +28,14 @@ impl Drop for Batch<'_> {
 }
 pub enum Input {
     Bams(Vec<PathBuf>),
-    /// Names and pairs of files.
-    Fastq(Vec<String>, Vec<(PathBuf, PathBuf)>),
+    /// Names and files.
+    Fastq(Vec<String>, Vec<Files>),
 }
 impl Input {
     pub fn files(&self) -> Vec<&Path> {
         match self {
             Input::Bams(b) => b.iter().map(|x| x.as_path()).collect(),
-            Input::Fastq(_, p) => p.iter().flat_map(|p| [p.0.as_path(), p.1.as_path()]).collect(),
+            Input::Fastq(_, p) => p.iter().flat_map(|p| [Some(p.0.as_path()), p.1.as_deref()]).flatten().collect(),
         }
     }
     fn samples(&self) -> Vec<String> {
@@ -179,14 +184,21 @@ fn list(root: &Path, before: &[u8], name: &str, batch: Value) -> std::io::Result
         None => a["batches"] = json!([name]),
     }
     let all = m["consolidated_metadata"]["metadata"].as_object_mut().unwrap();
-    let group = |attrs: &Value| json!({"zarr_format":3,"node_type":"group","attributes":attrs});
     if !all.contains_key("batches") {
         let g = group(&json!({}));
         fs::write(root.with_file_name("batches").join("zarr.json"), serde_json::to_vec_pretty(&g)?)?;
         all.insert("batches".into(), g);
     }
-    all.insert(name.into(), group(&batch["attributes"]));
-    for (k, v) in batch["consolidated_metadata"]["metadata"].as_object().unwrap() {
+    attach(root, m, name, batch)
+}
+fn group(attrs: &Value) -> Value {
+    json!({"zarr_format":3,"node_type":"group","attributes":attrs})
+}
+/// Replace the root metadata by `m`, with the finished store in folder `name` as a group. `part` is the metadata of that store.
+pub fn attach(root: &Path, mut m: Value, name: &str, part: Value) -> std::io::Result<()> {
+    let all = m["consolidated_metadata"]["metadata"].as_object_mut().unwrap();
+    all.insert(name.into(), group(&part["attributes"]));
+    for (k, v) in part["consolidated_metadata"]["metadata"].as_object().unwrap() {
         all.insert(format!("{name}/{k}"), v.clone());
     }
     let new = root.with_file_name(format!("zarr.json.{PART}{}", std::process::id()));

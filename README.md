@@ -27,9 +27,9 @@ import seqzarr
 import xarray as xr
 
 seqzarr.convert("rats.zarr", "genome.fa", ["rat1.bam", "rat2.bam"], mode="lossless")
-# or from paired FASTQ, without an aligner:
+# or from FASTQ, without an aligner:
 seqzarr.ingest("rats.zarr", "genome.fa", {"rat1": ("rat1_R1.fq.gz", "rat1_R2.fq.gz"),
-                                          "rat2": ("rat2_R1.fq.gz", "rat2_R2.fq.gz")}, mode="lossless")
+                                          "rat2": "rat2.fq.gz"}, mode="lossless")      # one file: reads without mates
 
 ds = xr.open_dataset("rats.zarr")          # one row per read; the engine is found by itself, nothing is loaded yet
 r = ds.sel(sample="rat1", contig="chr1", pos=slice(4_000_000, 4_010_000))   # reads that start there
@@ -51,17 +51,18 @@ seqzarr.counts("small.zarr", "counts.zarr")          # allele counts; xr.open_za
 ```
 
 The same on the shell: `seqzarr convert OUT.zarr REF.fa A.bam B.bam --lossless`, `seqzarr append OUT.zarr C.bam` and
-`seqzarr ingest OUT.zarr REF.fa rat1 R1.fq.gz R2.fq.gz rat2 R1.fq.gz R2.fq.gz --lossless`. Run `seqzarr` alone for all commands.
+`seqzarr ingest OUT.zarr REF.fa rat1 R1.fq.gz R2.fq.gz rat2 rat2.fq.gz - --lossless`. Run `seqzarr` alone for all commands.
 
 ## Working in xarray
 
-`xr.open_dataset(STORE, group=...)` opens three views, and `xr.open_datatree(STORE)` opens them together:
+`xr.open_dataset(STORE, group=...)` opens these views, and `xr.open_datatree(STORE)` opens them together:
 
 | Group | Dimensions | Select by |
 | --- | --- | --- |
 | `reads` (default) | read, cycle | `sample`, `contig`, `pos` with `.sel()` |
 | `alleles` | variant, sample | `variant`, `sample` with `.sel()`; ranges with `.seqzarr.region()` |
 | `coverage` | window, sample | `contig`, `start`, `sample` with `.sel()` |
+| `proteins` | protein | `protein`, the name in the FASTA, with `.sel()` |
 
 - `pos` is 0-based, as in pysam. Variant names such as `chr1:4000123` and `.seqzarr.region()` are 1-based, as in VCF and samtools.
 - `.sel(pos=slice(a, b))` finds reads by their first base and includes `b`. `.seqzarr.region()` finds every read that covers the range.
@@ -88,6 +89,44 @@ p = r.ref_pos.values; np.bincount(p[p >= 0])           # depth at every genome p
   base sequenced. On reverse-strand reads (`r.reverse`) it is the rightmost base on the genome.
 - `seq`, `qual` and `ref_pos` are read x cycle tables in that order. `ref_pos` gives the genome position of each base.
 - **Analyse qualities only in a `lossless` or `exact` store.** The default replaces most qualities by one usual value, such as 37.
+
+## FASTQ and genomes
+
+Reads are stored as differences to a genome, so placing them on the right one is what makes a store small. `ingest` does that
+itself. Genomes that you use often can be kept on your computer under a name, and `"auto"` finds out which of them the reads are from:
+
+```python
+seqzarr.add_genome("rat", "rn7.fa.gz")                 # a file or an https, s3 or gs link; once per computer
+seqzarr.add_genome("mouse", "mm39.fa.gz")
+seqzarr.genomes()                                      # the names, sizes and sources
+
+seqzarr.ingest("rats.zarr", "rat", {"rat1": ("rat1_R1.fq.gz", "rat1_R2.fq.gz")})     # by name
+seqzarr.ingest("rats.zarr", "auto", {"rat1": ("rat1_R1.fq.gz", "rat1_R2.fq.gz")})    # recognised from the reads
+seqzarr.guess_genome("rat1_R1.fq.gz")                  # how well each genome fits, without storing anything
+```
+
+On the shell: `seqzarr genome add NAME FASTA`, `genome list`, `genome remove NAME`, `genome guess FASTQ`, and `auto` in place of `REF.fa`.
+
+- **How it chooses.** Of the first 100,000 reads of each sample, it takes a fixed small part of the 21-mers and looks them up in
+  each genome. A genome needs 60% of them and a lead of 8 points over the next one. `ds.seqzarr.info()` shows the choice.
+- **When unsure it stops**, before any work, and says what it found: when no genome fits, or when samples are from different ones.
+  If only some samples are unclear, such as very poor runs, it uses the genome of the others and names the unclear ones.
+- **It only knows the genomes you added.** Close relatives and two assemblies of one species are too alike to tell apart, so
+  name the genome there. Of 33 public runs tried with 7 species, 20 were recognised, none wrongly, and 13 declined.
+- A mammal takes about 850 MB in `seqzarr/genomes` in your local application data, and 20 to 40 s to add. The variable
+  `SEQZARR_GENOMES` names another folder, such as one that a lab shares.
+- **Placement.** Ends that do not fit, such as adapters, are clipped and kept. A read in a repeat is placed near its mate. Reads that
+  fit several places equally well get a low mapping quality, as with other aligners.
+
+Measured with real rat reads and the rat genome rn6, whose copy adds 699 MB to a store once:
+
+| `lossless` store | Reads | Placed | Store without genome | Time, 4 cores | Memory |
+| --- | --- | --- | --- | --- | --- |
+| 4 low-pass samples, pairs | 4 million | 98.2% | 56 MB | 131 s | 7.3 GB |
+| 3 ddGBS samples, no mates | 1.5 million | 96.8% | 22.5 MB | 79 s | |
+
+Without a genome the 4 low-pass samples take 171 MB, and with the mouse genome 154 MB. Of simulated pairs with a mapping quality of 20
+or more, 0.001% were in the wrong place. That was 87% of the reads, against 91% for BWA-MEM, with 0.007% wrong.
 
 ## Adding samples
 
@@ -116,6 +155,41 @@ They become a batch: a folder of their own in `rats.zarr/batches/`. The store st
 No command deletes or changes its inputs. An output path that is also an input, or a folder that holds one, is refused.
 Converting to a folder that already holds a SeqZarr store replaces that store, and exporting to a file that exists replaces
 the file.
+
+## Proteins
+
+A store can also hold a protein FASTA, in a group of its own: next to the reads, or alone.
+
+```python
+seqzarr.add_proteins("rats.zarr", "proteins.fa")       # into a finished store of reads, whose reads stay as they are
+seqzarr.add_proteins("proteins.zarr", "proteins.fa")   # or into a new store; plain or gzipped FASTA
+seqzarr.convert(..., proteins="proteins.fa")           # or together with the reads
+
+p = xr.open_dataset("rats.zarr", group="proteins")     # one row per protein: sequence, length, description
+p.sequence.sel(protein="NP_000537.3").item()
+p.isel(protein=p.description.str.contains("kinase").values).length.values
+seqzarr.find_peptide("rats.zarr", "LSQETFSDLWK")       # every protein that holds it, and where
+seqzarr.export_proteins("rats.zarr", "back.fa")
+```
+
+On the shell: `seqzarr proteins STORE P.fa`, `seqzarr peptide STORE SEQUENCE` and `seqzarr fasta STORE OUT.fa`.
+
+- Names, descriptions and residues come back exactly, small (masked) letters included. Allowed are the 20 amino acids,
+  B Z X U O J, `*` and `-`; anything else stops with a message before the store is touched.
+- Stretches that occur in an earlier protein, such as in isoforms, are found with syncmers and stored once.
+- Names are read when the group is opened. Sequences are read only for the proteins you ask for, also over a link.
+- One FASTA per store, of up to 2.1 billion residues. It has to fit in memory while it is added.
+- `download()` and saved selections leave proteins out.
+
+Sizes in MB. The human file took SeqZarr 3 s on four cores, and zstd and xz 74 s on one:
+
+| | Human, RefSeq | Swiss-Prot | 27 model species, RefSeq |
+| --- | --- | --- | --- |
+| FASTA | 74.7 | 274.5 | 365.9 |
+| gzip | 23.8 | 145.3 | 140.6 |
+| zstd -19 --long=29 | 9.0 | 79.3 | 74.1 |
+| xz -9 | 8.5 | 76.0 | 77.6 |
+| SeqZarr | 8.6 | 82.7 | 75.7 |
 
 ## Stores in the cloud
 
@@ -266,7 +340,8 @@ Stores written by older versions keep their size until they are converted again.
   again for that. A conversion that is interrupted starts over.
 - Links were tested against local servers, one of them imitating S3 with private buckets and signed links, not yet with a store in
   a real S3 bucket.
-- `ingest` (FASTQ without an aligner) allows one gap per read, and no clipping or split reads. Genomes above 4.29 Gb work, but were
+- `ingest` (FASTQ without an aligner) allows one gap per read, and no split reads: of a read that spans a break, the longer part is
+  placed and the rest clipped. For structural variants, use BAMs from an aligner. Genomes above 4.29 Gb work, but were
   tested with one simulated genome of 4.5 Gb only. Expect about 4 bytes of memory per base of the genome.
 - Opening a fast or archive store with plain `xr.open_zarr` needs `seqzarr.load_models(STORE)` first (a folder,
   packed store or link), and shows only stored columns. Use `xr.open_dataset`.

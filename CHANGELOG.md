@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.0
+
+- `ingest` clips read ends that do not fit the genome, such as adapters, and keeps the clipped bases. In a test with real
+  low-pass rat reads, 2.0% stay unplaced instead of 8.9%.
+- Reads in repeats are placed near their mate, and mapping qualities tell more: 72% of the same reads have 20 or more instead of
+  62%, and among simulated reads at that level 0.001% are in the wrong place instead of 0.003%.
+- `ingest`, `append` and `to_fastq` take reads without mates: `{"rat1": "rat1.fq.gz"}`, on the shell `rat1 rat1.fq.gz -`.
+- Genomes can be kept under a name and used in place of a FASTA file: `add_genome()`, `genomes()`, `remove_genome()`
+  (`seqzarr genome add`, `list`, `remove`).
+- `ingest(STORE, "auto", ...)` recognises which of these genomes the reads are from, and stops when it is not clear.
+  `guess_genome()` (`seqzarr genome guess`) shows how well each one fits.
+- The store version stays the same, and SeqZarr 0.7 and 0.8 read the new stores. Placements, and with them the content ID, differ from
+  those of earlier versions for the same FASTQ files. Nothing changes for BAMs.
+
+## 0.8.0
+
+- Protein FASTA files in a store: `add_proteins()`, `convert(..., proteins=)`, `export_proteins()`, `find_peptide()`, and the xarray
+  group `proteins`. They sit in a group of their own, next to the reads or alone. What is stored for reads does not change.
+- Everything else is as in 0.7.0, which also reads the new stores, without the proteins.
+
 ## 0.7.0
 
 - `seqzarr.append(STORE, samples)` (`seqzarr append`) adds BAMs or FASTQ files to a store. The samples that are there are not

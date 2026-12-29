@@ -1,5 +1,5 @@
 //! Python bindings: chunk codecs for zarr-python and the virtual base matrix for xarray.
-use crate::{codec::*, joined::Joined, query::Rows, rans::*, remote::*, zarr::Reader};
+use crate::{codec::*, joined::Joined, proteins::Proteins, query::Rows, rans::*, remote::*, zarr::Reader};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods};
 use pyo3::{prelude::*, types::PyBytes};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
@@ -31,6 +31,19 @@ fn guard<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> PyResult<T> {
 #[pyfunction]
 fn run(py: Python<'_>, args: Vec<String>) -> PyResult<i32> {
     guard(py, || crate::cli::run(&args))
+}
+/// What is known about each genome that is kept under a name, as JSON.
+#[pyfunction]
+fn genomes(py: Python<'_>) -> PyResult<String> {
+    guard(py, || serde_json::Value::from(crate::genomes::list()).to_string())
+}
+/// For each FASTQ file the share of its 21-mers found in each genome, best first.
+#[pyfunction]
+fn guess_genome(py: Python<'_>, files: Vec<PathBuf>) -> PyResult<Vec<Vec<(String, f64)>>> {
+    guard(py, || {
+        let marks = crate::genomes::marks();
+        files.iter().map(|f| crate::genomes::compare(f, &marks).0).collect()
+    })
 }
 /// The shared quality models of a store as (array name, id, alphabet, bytes). Opens links and packed stores too.
 #[pyfunction]
@@ -298,6 +311,38 @@ impl PyCohort {
         guard(py, || crate::bam::write(&out, &self.0.export(sample)))
     }
 }
+#[pyclass(frozen, name = "Proteins")]
+struct PyProteins(Proteins);
+#[pymethods]
+impl PyProteins {
+    #[new]
+    #[pyo3(signature = (path, options=None))]
+    fn new(py: Python<'_>, path: PathBuf, options: Option<HashMap<String, String>>) -> PyResult<Self> {
+        let a = access(options);
+        guard(py, || PyProteins(Proteins::from_reader(&Reader::open_with(&path, &a, None))))
+    }
+    /// Attributes of the proteins as JSON text.
+    fn meta(&self) -> String {
+        self.0.z.meta["attributes"]["seqzarr"].to_string()
+    }
+    fn ids(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        guard(py, || self.0.z.run(|| self.0.ids()))
+    }
+    fn lengths<'p>(&self, py: Python<'p>, r: Vec<Rows>) -> PyResult<Bound<'p, PyArray1<u32>>> {
+        let get = || r.iter().flat_map(|r| self.0.z.u32s("length", r.0, r.1)).collect::<Vec<u32>>();
+        Ok(guard(py, || self.0.z.run(get))?.into_pyarray(py))
+    }
+    fn sequences(&self, py: Python<'_>, r: Vec<Rows>) -> PyResult<Vec<String>> {
+        guard(py, || self.0.z.run(|| self.0.sequences(&r)))
+    }
+    fn descriptions(&self, py: Python<'_>, r: Vec<Rows>) -> PyResult<Vec<String>> {
+        guard(py, || self.0.z.run(|| self.0.descriptions(&r)))
+    }
+    /// Places of an exact peptide as (protein, offset).
+    fn find(&self, py: Python<'_>, peptide: &str) -> PyResult<Vec<Rows>> {
+        guard(py, || self.0.z.run(|| self.0.find(peptide.as_bytes())))
+    }
+}
 fn access(o: Option<HashMap<String, String>>) -> Access {
     let mut o = o.unwrap_or_default();
     let mut a = Access {
@@ -347,6 +392,8 @@ fn save_rows(
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run, m)?)?;
+    m.add_function(wrap_pyfunction!(genomes, m)?)?;
+    m.add_function(wrap_pyfunction!(guess_genome, m)?)?;
     m.add_function(wrap_pyfunction!(save_rows, m)?)?;
     m.add_function(wrap_pyfunction!(set_credentials, m)?)?;
     m.add_function(wrap_pyfunction!(pack_enc, m)?)?;
@@ -358,5 +405,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(packfast_dec, m)?)?;
     m.add_class::<Tables>()?;
     m.add_class::<Prior>()?;
+    m.add_class::<PyProteins>()?;
     m.add_class::<PyCohort>()
 }

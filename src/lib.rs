@@ -9,9 +9,11 @@ pub mod convert;
 pub mod counts;
 pub mod detect;
 pub mod genome;
+pub mod genomes;
 pub mod ingest;
 pub mod joined;
 pub mod map;
+pub mod proteins;
 #[cfg(feature = "python")]
 mod py;
 pub mod query;

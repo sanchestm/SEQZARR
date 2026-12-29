@@ -3,7 +3,9 @@ use crate::{
     append::{append, outside, spare, Input},
     bam,
     convert::*,
+    genomes,
     joined::Joined,
+    proteins::Proteins,
     store::*,
     zarr::*,
 };
@@ -51,6 +53,7 @@ pub fn opts(a: &[String], genome: &dyn Fn() -> Reference) -> Opts {
         policy_text: "exact".into(),
         drop_tags: if full || has("--keep-tags") { vec![] } else { vec!["XA".into(), "XS".into()] },
         drop_duplicates: has("--drop-duplicates"),
+        genome: serde_json::Value::Null,
     };
     if a.iter().any(|x| x.starts_with("--drop-tags=")) {
         o.drop_tags = text("--drop-tags=").split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()
@@ -87,6 +90,18 @@ pub fn opts(a: &[String], genome: &dyn Fn() -> Reference) -> Opts {
         panic!("--qual must be exact, auto, bins:... or sites:FILE")
     };
     o
+}
+/// Proteins into a store of their own, or next to the reads of a finished one.
+fn add_proteins(store: &Path, fa: &Path, a: &[String], t: Instant) {
+    let has = |f: &str| a.iter().any(|x| x == f);
+    let named = [("--open", Profile::Open), ("--archive", Profile::Archive), ("--fast", Profile::Fast)];
+    let profile = named.into_iter().find(|x| has(x.0)).map(|x| x.1); // else that of the store
+    let mut s = crate::proteins::add(store, fa, profile, !has("--no-map"));
+    s.sort_by_key(|x| std::cmp::Reverse(x.1));
+    for (k, n) in &s {
+        println!("{n:>12}  {k}")
+    }
+    println!("{:>12}  TOTAL protein arrays in {:.1}s", s.iter().map(|x| x.1).sum::<usize>(), t.elapsed().as_secs_f64())
 }
 /// Run one command. Returns the exit code; problems are raised as panics with a readable message.
 pub fn run(a: &[String]) -> i32 {
@@ -128,6 +143,9 @@ pub fn run(a: &[String]) -> i32 {
         "--min-quality=",
         "--min-mapq=",
         "--mismatches=",
+        "--proteins=",
+        "--no-map",
+        "--fast",
     ];
     if let Some(x) =
         a.iter().find(|x| x.starts_with("--") && !KNOWN.iter().any(|k| x == k || k.ends_with('=') && x.starts_with(k)))
@@ -139,8 +157,10 @@ pub fn run(a: &[String]) -> i32 {
         "convert" => 4,
         "append" => 3,
         "ingest" => 6,
+        "genome" => 2,
         "export" => 4,
-        "fastq" => 5,
+        "fastq" => 4,
+        "proteins" | "peptide" | "fasta" => 3,
         "counts" | "find" | "verify" | "read" => 3,
         "check" | "detect" => 2,
         "bench" => 4,
@@ -159,21 +179,42 @@ pub fn run(a: &[String]) -> i32 {
         eprintln!("--drop-duplicates is for convert, and leaves out reads that --exact promises to keep");
         return 2;
     }
+    let proteins = a.iter().find_map(|x| x.strip_prefix("--proteins=")).map(PathBuf::from);
+    if let Some(p) = &proteins {
+        if !matches!(pos[0].as_str(), "convert" | "ingest") {
+            eprintln!(
+                "--proteins is for convert and ingest; seqzarr proteins STORE P.fa adds them to a finished store"
+            );
+            return 2;
+        }
+        crate::proteins::check(p) // before the reads, which may take hours
+    }
     match pos.first().map(|s| s.as_str()) {
         Some("convert" | "ingest" | "append") => {
             let new = pos[0] != "append";
             let (store, rest) = (Path::new(pos[1]), &pos[if new { 3 } else { 2 }..]);
             let input = if pos[0] == "ingest" || has("--fastq") {
-                assert!(rest.len().is_multiple_of(3), "FASTQ files are given as NAME R1 R2 for every sample");
-                let files = |c: &[&String]| (PathBuf::from(c[1]), PathBuf::from(c[2]));
+                assert!(rest.len().is_multiple_of(3), "FASTQ files are given as NAME R1 R2 for every sample, or NAME R1 - without mates");
+                let files = |c: &[&String]| (PathBuf::from(c[1]), (c[2] != "-").then(|| PathBuf::from(c[2])));
                 Input::Fastq(rest.chunks(3).map(|c| c[0].clone()).collect(), rest.chunks(3).map(files).collect())
             } else {
                 Input::Bams(rest.iter().map(|s| s.into()).collect())
             };
             let (mut s, placed, total) = if new {
-                let genome = Path::new(pos[2]);
-                spare(input.files().into_iter().chain([genome]), store);
-                let o = opts(a, &|| Reference::fasta(genome));
+                let mut known = serde_json::Value::Null;
+                if pos[2] == "auto" {
+                    let Input::Fastq(names, files) = &input else {
+                        panic!("only ingest can recognise the genome: name the one that the BAMs were aligned to")
+                    };
+                    let first: Vec<&Path> = files.iter().map(|f| f.0.as_path()).collect();
+                    known = genomes::guess(names, &first)
+                } else if !Path::new(pos[2]).exists() && genomes::find(Path::new(pos[2])).is_some() {
+                    known = serde_json::json!({"name":pos[2],"chosen":"by name"})
+                }
+                let genome = Path::new(known["name"].as_str().unwrap_or(pos[2]));
+                spare(input.files().into_iter().chain([genome]).chain(proteins.as_deref()), store);
+                let mut o = opts(a, &|| Reference::fasta(genome));
+                o.genome = known.clone();
                 input.store(Target::New { genome, out: store }, &o)
             } else {
                 let fa = a.iter().find_map(|x| x.strip_prefix("--reference="));
@@ -194,8 +235,52 @@ pub fn run(a: &[String]) -> i32 {
             if total > 0 {
                 println!("{total} reads, {:.2}% placed", 100.0 * placed as f64 / total as f64)
             }
-            println!("{:>12}  TOTAL arrays in {:.1}s", s.iter().map(|x| x.1).sum::<usize>(), t.elapsed().as_secs_f64())
+            println!("{:>12}  TOTAL arrays in {:.1}s", s.iter().map(|x| x.1).sum::<usize>(), t.elapsed().as_secs_f64());
+            if let Some(p) = &proteins {
+                add_proteins(Path::new(pos[1]), p, &[], Instant::now())
+            }
         }
+        Some("proteins") => add_proteins(Path::new(pos[1]), Path::new(pos[2]), a, t),
+        Some("fasta") => {
+            outside(Path::new(pos[1]), Path::new(pos[2]));
+            let p = Proteins::open(Path::new(pos[1]));
+            std::fs::write(pos[2], p.fasta()).unwrap_or_else(|e| panic!("cannot write {}: {e}", pos[2]));
+            println!("{} proteins in {:.2}s", p.len(), t.elapsed().as_secs_f64())
+        }
+        Some("peptide") => {
+            let p = Proteins::open(Path::new(pos[1]));
+            let (ids, r) = (p.ids(), p.find(pos[2].as_bytes()));
+            for (i, at) in &r {
+                println!("{}\t{}", ids[*i], at + 1)
+            }
+            println!("{} places among {} proteins in {:.2}s", r.len(), p.len(), t.elapsed().as_secs_f64())
+        }
+        Some("genome") => match (pos[1].as_str(), pos.len()) {
+            ("add", 4) => {
+                let g = genomes::add(pos[2], pos[3]);
+                println!("{}: {} bases in {} contigs, kept in {}", pos[2], g["bases"], g["contigs"], genomes::folder().display());
+                if g["marks"].as_u64() < Some(genomes::ENOUGH as u64) {
+                    println!("it is too small to be recognised from reads: name it in ingest")
+                }
+            }
+            ("list", 2) => genomes::list().iter().for_each(|g| {
+                let text = |k: &str| g[k].as_str().unwrap_or("").to_string();
+                println!("{}\t{} bases\t{} contigs\t{}", text("name"), g["bases"], g["contigs"], text("source"))
+            }),
+            ("remove", 3) => genomes::remove(pos[2]),
+            ("guess", 3..) => {
+                let marks = genomes::marks();
+                for f in &pos[2..] {
+                    let (r, n) = genomes::compare(Path::new(f), &marks);
+                    let r: Vec<String> = r.iter().map(|x| format!("{} {:.1}%", x.0, 100.0 * x.1)).collect();
+                    println!("{f}\t{}\t{n} 21-mers", r.join(", "))
+                }
+            }
+            _ => {
+                eprintln!("seqzarr genome add NAME FASTA | list | remove NAME | guess FASTQ...");
+                return 2;
+            }
+        },
         Some("counts") => {
             spare([Path::new(pos[1])], Path::new(pos[2]));
             outside(Path::new(pos[1]), Path::new(pos[2]));
@@ -253,9 +338,10 @@ pub fn run(a: &[String]) -> i32 {
             }
             let mut r = Reader::open(Path::new(pos[1]));
             let mut parts = r.batches();
+            let proteins = r.proteins();
             parts.insert(0, r);
             let (mut n, mut bad) = (0, 0);
-            for r in &parts {
+            for r in parts.iter().chain(&proteins) {
                 let i = &r.meta["attributes"]["seqzarr"]["integrity"];
                 for (p, h) in i["files"].as_object().into_iter().flatten() {
                     let ok = r.whole(p).is_ok_and(|b| blake3::hash(&b).to_hex().as_str() == h.as_str().unwrap());
@@ -343,13 +429,17 @@ pub fn run(a: &[String]) -> i32 {
         }
         Some("fastq") => {
             use std::io::Write;
-            assert!(pos[3] != pos[4], "write the two mates to different files");
-            pos[3..5].iter().for_each(|p| outside(Path::new(pos[1]), Path::new(p)));
+            let out = &pos[3..pos.len().min(5)];
+            assert!(out.len() == 1 || out[0] != out[1], "write the two mates to different files");
+            out.iter().for_each(|p| outside(Path::new(pos[1]), Path::new(p)));
             let c = Joined::open(Path::new(pos[1]), None);
             let s = c.sample_named(pos[2]);
             let b = c.export(s);
+            let paired = b.recs.iter().any(|r| bam::view(r).flag & 1 == 1);
+            assert!(!paired || out.len() == 2, "sample {} has read pairs: give two files", pos[2]);
+            assert!(paired || out.len() == 1, "the reads of sample {} have no mates: give one file", pos[2]);
             let mut w: Vec<_> =
-                [pos[3], pos[4]].iter().map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap())).collect();
+                out.iter().map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap())).collect();
             let mut m: std::collections::HashMap<Vec<u8>, (bool, String)> = Default::default();
             for r in &b.recs {
                 let v = bam::view(r);
@@ -371,6 +461,10 @@ pub fn run(a: &[String]) -> i32 {
                     String::from_utf8(sq).unwrap(),
                     String::from_utf8(q).unwrap()
                 );
+                if v.flag & 1 == 0 {
+                    w[0].write_all(t.as_bytes()).unwrap();
+                    continue;
+                }
                 let one = v.flag & 64 != 0;
                 match m.remove(v.name) {
                     None => {
@@ -475,13 +569,18 @@ pub fn run(a: &[String]) -> i32 {
         }
         _ => eprintln!(
             "seqzarr convert OUT.zarr REF.fa IN.bam...          many BAMs into one store
-seqzarr ingest  OUT.zarr REF.fa NAME R1 R2 [...]     paired FASTQ into a store, no aligner
+seqzarr ingest  OUT.zarr REF.fa NAME R1 R2 [...]     FASTQ into a store, no aligner; - for R2 if there is none
 seqzarr append  STORE IN.bam...                      add samples; the ones in the store stay as they are
 seqzarr append  STORE --fastq NAME R1 R2 [...]
+seqzarr genome  add NAME FASTA | list | remove NAME | guess FASTQ...   genomes to use by name; REF.fa can be a name, or for
+                ingest the word auto, which finds the genome from the reads
 seqzarr export  STORE SAMPLE OUT.bam | STORE all DIR  back to BAM (--original undoes corrections)
-seqzarr fastq   STORE SAMPLE R1.fq R2.fq
+seqzarr fastq   STORE SAMPLE R1.fq R2.fq             or one file for reads without mates
 seqzarr counts  STORE OUT.zarr [--reads]             allele counts per site and sample
 seqzarr find    STORE SEQUENCE [--mismatches=2]
+seqzarr proteins STORE P.fa                          protein FASTA into a new store, or next to the reads of one
+seqzarr fasta   STORE OUT.fa                         all proteins back as FASTA
+seqzarr peptide STORE SEQUENCE                       which proteins hold it, and where
 seqzarr verify  STORE IN.bam...                      compare every byte (stores made with --exact)
 seqzarr pack    STORE OUT.zarr.zip                   one file, for signed links (Python package only)
 seqzarr check   STORE | read STORE CONTENT_ID:ROW | detect FILE...
@@ -490,6 +589,7 @@ convert and ingest keep qualities where they can matter, correct sequencing erro
 use row numbers as read names. --lossless keeps everything but the names; --exact keeps those too. Also:
   --qual=exact | auto[,min:3][,below:20] | bins:10,20,30,35 | sites:FILE   --keep-tags | --drop-tags=XA,XS
   --no-correct | --correct=0.8 | --no-undo   --archive (smallest) | --open (stock Zarr codecs)
+  --proteins=P.fa (add a protein FASTA to the same store)
   --drop-duplicates (convert; leaves out reads marked as duplicates, for good)
   --window=250000  --shard-mb=512  --read-length=N  --ref-external  --consensus
 append takes these options from the store. ingest, and convert for unsorted BAMs, sort reads on disk next to the store: --temp=DIR puts them elsewhere, --sort-mb=512 is the memory for sorting"

@@ -29,7 +29,8 @@ LETTERS = np.array(list("ACGTN"), dtype=object)
 MISSING_INT = -(2**31)
 TAGS = {"AS": ": alignment score", "NM": ": number of differences from the genome", "MQ": ": mapping quality of the mate", "XS": ": score of the second-best place"}
 TYPES = {"reads/length": "u2", "corrections/count": "u2", "reads/cigar_id": "u4"}
-GROUPS = ("reads", "alleles", "coverage")
+ONLY_PROTEINS = "this store holds only proteins"  # said by the Rust reader
+GROUPS = ("reads", "alleles", "coverage", "proteins")
 
 
 class Store:
@@ -176,6 +177,40 @@ class Column(BackendArray):
             return np.array(s.samples, dtype=object)[sample]
         names = np.array([*s.contigs, "*"], dtype=object)
         return names[np.searchsorted(s.first_window, window, side="right") - 1]
+
+
+class ProteinStore:
+    """The proteins of a store. Opens on first use, and again after pickling."""
+
+    def __init__(self, path, options=None):
+        path = os.fspath(path)
+        self.path, self.options = path if "://" in path else os.path.abspath(path), options
+
+    def __getstate__(self):
+        return {"path": self.path, "options": self.options}
+
+    def __setstate__(self, s):
+        self.__init__(**s)
+
+    @cached_property
+    def core(self):
+        return _core.Proteins(self.path, self.options)
+
+    @cached_property
+    def ids(self):
+        return self.core.ids()
+
+
+class ProteinColumn(Column):
+    """Lengths, sequences or descriptions of proteins."""
+
+    def _read(self, ranges):
+        x = getattr(self.store.core, self.kind)(ranges) if ranges else []
+        if self.dtype != object:
+            return np.asarray(x, self.dtype)
+        out = np.empty(len(x), dtype=object)
+        out[:] = x
+        return out
 
 
 class Coverage(BackendArray):
@@ -531,6 +566,20 @@ def _coverage(s):
     return ds.assign_coords(sample=("sample", s.samples))
 
 
+def _proteins(s):
+    m = json.loads(s.core.meta())
+    n = m["proteins"]
+    v = {}
+    for name, kind, dtype, text in (("sequence", "sequences", object, "amino acids as text, small letters as in the FASTA"),
+                                    ("length", "lengths", "uint32", "number of amino acids"),
+                                    ("description", "descriptions", object, "header line after the name")):
+        v[name] = xr.Variable("protein", indexing.LazilyIndexedArray(ProteinColumn(s, kind, dtype, (n,))), {"long_name": text})
+        v[name].encoding["preferred_chunks"] = {"protein": 16384}
+    ids = pd.Index(np.array(s.ids, dtype=object), dtype=object)
+    return xr.Dataset(v, coords={"protein": ("protein", ids, {"long_name": "name in the FASTA"})},
+                      attrs={"source": s.path.split("?")[0], "content_id": m["integrity"]["content_id"]})
+
+
 def _options(path, storage_options, cache_dir, cache_mb):
     """Settings for stores behind a link, as plain text for the Rust reader. None for local paths."""
     path = os.fspath(path)
@@ -561,11 +610,23 @@ class SeqZarrBackend(BackendEntrypoint):
 
     def open_dataset(self, filename_or_obj, *, drop_variables=None, group=None, fasta=None, min_quality=20, min_mapq=20,
                      storage_options=None, cache_dir=None, cache_mb=256):
-        group = (group or "reads").strip("/")
+        options = _options(filename_or_obj, storage_options, cache_dir, cache_mb)
+        named, group = group is not None, (group or "reads").strip("/")
         if group not in GROUPS:
             raise ValueError(f"group must be one of {', '.join(GROUPS)}; the raw arrays are in xr.open_zarr(STORE, group=...)")
-        s = Store(filename_or_obj, fasta, _options(filename_or_obj, storage_options, cache_dir, cache_mb))
-        ds = _reads(s) if group == "reads" else _coverage(s) if group == "coverage" else _alleles(s, min_quality, min_mapq)
+        if group != "proteins":
+            try:
+                s = Store(filename_or_obj, fasta, options)
+            except RuntimeError as e:
+                if ONLY_PROTEINS not in str(e):
+                    raise
+                if named:
+                    raise ValueError(f"{e}: open the group 'proteins'") from None
+                group = "proteins"
+        if group == "proteins":
+            ds = _proteins(ProteinStore(filename_or_obj, options))
+        else:
+            ds = _reads(s) if group == "reads" else _coverage(s) if group == "coverage" else _alleles(s, min_quality, min_mapq)
         return ds.drop_vars(drop_variables, errors="ignore") if drop_variables else ds
 
     def guess_can_open(self, filename_or_obj):
@@ -577,31 +638,41 @@ class SeqZarrBackend(BackendEntrypoint):
                     a = json.loads(z.read(root))["attributes"]
             else:
                 a = json.loads((path / "zarr.json").read_text())["attributes"]
-            return a.get("seqzarr", {}).get("layout") == "short"
+            return a.get("seqzarr", {}).get("layout") in ("short", "proteins")
         except (OSError, TypeError, ValueError, KeyError, zipfile.BadZipFile):
             return False
 
     def open_groups_as_dict(self, filename_or_obj, *, drop_variables=None, fasta=None, min_quality=20, min_mapq=20,
                             storage_options=None, cache_dir=None, cache_mb=256):
-        s = Store(filename_or_obj, fasta, _options(filename_or_obj, storage_options, cache_dir, cache_mb))
+        options = _options(filename_or_obj, storage_options, cache_dir, cache_mb)
+        try:
+            s = Store(filename_or_obj, fasta, options)
+        except RuntimeError as e:
+            if ONLY_PROTEINS not in str(e):
+                raise
+            p = _proteins(ProteinStore(filename_or_obj, options))
+            return {"/": xr.Dataset(attrs=p.attrs), "/proteins": p.drop_vars(drop_variables or [], errors="ignore")}
         o = {"/": xr.Dataset(attrs=_attrs(s)), "/reads": _reads(s)}
         if s.selection is None:
             o["/coverage"] = _coverage(s)
             if s.facts["sites"]:
                 o["/alleles"] = _alleles(s, min_quality, min_mapq)
+            if "proteins/length" in s.arrays:
+                o["/proteins"] = _proteins(ProteinStore(filename_or_obj, options))
         return {k: d.drop_vars(drop_variables, errors="ignore") if drop_variables else d for k, d in o.items()}
 
     def open_datatree(self, filename_or_obj, **kwargs):
         return xr.DataTree.from_dict(self.open_groups_as_dict(filename_or_obj, **kwargs))
 
 
-def open(path, group="reads", **kwargs):
+def open(path, group=None, **kwargs):
     """Open a store as a lazy xarray Dataset. Short for xr.open_dataset(path, engine="seqzarr", group=group).
 
     path: a folder or a packed .zarr.zip, or a link to either: https://..., s3://bucket/path or gs://bucket/path. A signed link
           opens one file, so it needs a packed store. Behind a link only metadata is read now; later steps fetch just the chunks
           they need.
-    group: "reads" (one row per read), "alleles" (variant x sample counts) or "coverage" (window x sample read counts).
+    group: "reads" (one row per read), "alleles" (variant x sample counts), "coverage" (window x sample read counts) or
+          "proteins" (one row per protein). Left out, a store that holds only proteins opens as proteins.
     fasta: a local genome. Needed for stores written without one; for links it also saves downloading the genome.
     storage_options: for private links: key, secret, token, region, endpoint, headers, or anon=True. For s3:// your usual AWS
           credentials are found by themselves.
@@ -714,6 +785,8 @@ class Accessor:
                "size_MB": round(size / 1e6, 2) if size else None, "qualities": " and ".join(s.facts["quality_policy"]),
                "error_correction": f"probability >= {c['min_probability']}" if c else "none", "read_names": s.info["read_names"],
                "dropped_tags": ", ".join(s.info["dropped_tags"]) or "none", "content_id": s.facts["content_id"][:16]}
+        if s.info.get("genome"):
+            out["genome"] = f"{s.info['genome']['name']}, {s.info['genome']['chosen']}"
         if s.facts["batches"] > 1:
             out["batches"] = s.facts["batches"]
         if s.selection is not None:

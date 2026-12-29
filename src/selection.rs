@@ -24,15 +24,20 @@ fn groups(r: &[Rows]) -> Vec<&[Rows]> {
     r.chunk_by(|x, y| y.0 - x.1 < RC).collect()
 }
 
-impl Cohort {
+impl Reader {
     /// Run `f` on enough threads. Behind a link most of them wait for answers, so there are more than cores.
     pub fn run<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
         static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-        if self.z.far.is_none() {
+        if self.far.is_none() {
             return f();
         }
         let n = rayon::current_num_threads().max(16);
         POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap()).install(f)
+    }
+}
+impl Cohort {
+    pub fn run<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
+        self.z.run(f)
     }
     pub fn many<T: Send + Sync + Copy>(&self, r: &[Rows], f: impl Fn(usize, usize) -> Vec<T> + Sync) -> Vec<T> {
         let r: Vec<Rows> = r.iter().copied().filter(|r| r.0 < r.1).collect();
@@ -365,6 +370,9 @@ pub fn save(
             st.group(inside.trim_end_matches('/'), a)
         }
         for (p, m) in c.z.meta["consolidated_metadata"]["metadata"].as_object().unwrap() {
+            if p.split('/').next() == Some("proteins") {
+                continue; // a selection of reads leaves them out
+            }
             let p = format!("{inside}{p}");
             if m["node_type"] == "group" {
                 st.group(&p, m["attributes"].clone())

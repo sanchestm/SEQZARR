@@ -36,39 +36,80 @@ pub struct Reference {
     pub seq: Vec<u8>,
     pub code: Vec<u8>,
 }
+/// The text of a FASTA file as read from disk, which may be compressed with gzip or zstd.
+pub fn fasta_text(raw: Vec<u8>, p: &Path) -> Vec<u8> {
+    let text = if raw.starts_with(&[31, 139]) {
+        let mut t = vec![];
+        let r = std::io::Read::read_to_end(&mut flate2::read::MultiGzDecoder::new(&raw[..]), &mut t);
+        r.unwrap_or_else(|e| panic!("{} is damaged: {e}", p.display()));
+        t
+    } else if raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        // genomes that are kept under a name consist of many frames, which are read in parallel
+        let mut frames = vec![];
+        let mut rest = &raw[..];
+        while !rest.is_empty() {
+            let n = zstd::zstd_safe::find_frame_compressed_size(rest).unwrap_or(rest.len());
+            frames.push(&rest[..n]);
+            rest = &rest[n..]
+        }
+        let some =
+            |f: &&[u8]| zstd::stream::decode_all(*f).unwrap_or_else(|e| panic!("{} is damaged: {e}", p.display()));
+        let parts: Vec<Vec<u8>> = frames.par_iter().map(some).collect();
+        drop(raw);
+        parts.concat()
+    } else {
+        raw
+    };
+    assert!(text.first() == Some(&b'>'), "{} is not a FASTA file", p.display());
+    text
+}
+/// Every record of a FASTA file, read in parallel: `f` gets the header line and the lines below it. Besides a file, `p` can be
+/// the name of a genome that is kept on this computer.
+pub fn fasta_records<T: Send>(p: &Path, f: impl Fn(&[u8], &[u8]) -> T + Sync) -> Vec<T> {
+    let kept = if p.exists() { None } else { crate::genomes::find(p) };
+    let p = kept.as_deref().unwrap_or(p);
+    let raw = std::fs::read(p).unwrap_or_else(|e| {
+        let name = p.to_string_lossy();
+        // a bare word is more likely a name than a file
+        if e.kind() == std::io::ErrorKind::NotFound && !name.contains(['/', '\\', '.']) {
+            panic!("{}", crate::genomes::unknown(&name))
+        }
+        panic!("{}: {e}", p.display())
+    });
+    records(&fasta_text(raw, p), f)
+}
+/// Code of a base in a text: 0-3 = A C G T, 4 = anything else.
+pub fn base(b: &u8) -> u8 {
+    match b | 32 {
+        b'a' => 0,
+        b'c' => 1,
+        b'g' => 2,
+        b't' => 3,
+        _ => 4,
+    }
+}
+pub fn records<T: Send>(raw: &[u8], f: impl Fn(&[u8], &[u8]) -> T + Sync) -> Vec<T> {
+    let at: Vec<usize> = (0..raw.len())
+        .into_par_iter()
+        .with_min_len(1 << 20)
+        .filter(|&i| raw[i] == b'>' && (i == 0 || raw[i - 1] == b'\n'))
+        .collect();
+    (0..at.len())
+        .into_par_iter()
+        .map(|k| {
+            let c = &raw[at[k] + 1..at.get(k + 1).copied().unwrap_or(raw.len())];
+            let n = c.iter().position(|&b| b == b'\n').unwrap_or(c.len());
+            f(&c[..n], &c[n..])
+        })
+        .collect()
+}
 impl Reference {
     /// Plain or gzipped FASTA. Contigs are read in parallel.
     pub fn fasta(p: &Path) -> Self {
-        let mut raw = std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-        if raw.starts_with(&[31, 139]) {
-            use std::io::Read;
-            let mut t = vec![];
-            flate2::read::MultiGzDecoder::new(&raw[..]).read_to_end(&mut t).expect("damaged gzip FASTA");
-            raw = t
-        }
-        assert!(raw.first() == Some(&b'>'), "{} is not a FASTA file", p.display());
-        let at: Vec<usize> = (0..raw.len())
-            .into_par_iter()
-            .with_min_len(1 << 20)
-            .filter(|&i| raw[i] == b'>' && (i == 0 || raw[i - 1] == b'\n'))
-            .collect();
-        let contigs: Vec<(String, Vec<u8>)> = (0..at.len())
-            .into_par_iter()
-            .map(|k| {
-                let c = &raw[at[k] + 1..at.get(k + 1).copied().unwrap_or(raw.len())];
-                let n = c.iter().position(|&b| b == b'\n').unwrap_or(c.len());
-                let name = String::from_utf8_lossy(&c[..n]).split_whitespace().next().unwrap_or("").to_string();
-                let code = |b: &u8| match b | 32 {
-                    b'a' => 0,
-                    b'c' => 1,
-                    b'g' => 2,
-                    b't' => 3,
-                    _ => 4,
-                };
-                (name, c[n..].iter().filter(|b| !b.is_ascii_whitespace()).map(code).collect())
-            })
-            .collect();
-        drop(raw);
+        let contigs: Vec<(String, Vec<u8>)> = fasta_records(p, |head, body| {
+            let name = String::from_utf8_lossy(head).split_whitespace().next().unwrap_or("").to_string();
+            (name, body.iter().filter(|b| !b.is_ascii_whitespace()).map(base).collect())
+        });
         let mut r = Reference { names: vec![], start: vec![], seq: vec![], code: vec![] };
         for (n, c) in contigs {
             r.names.push(n);
@@ -690,6 +731,7 @@ impl Cohort {
     }
     fn build(z: Reader, fa: Option<&Path>, before: Option<(&Cohort, &Cohort)>) -> Self {
         let a = z.meta["attributes"]["seqzarr"].clone();
+        assert!(a["layout"] != "proteins", "this store holds only proteins");
         let ct = a["contigs"].as_array().unwrap();
         let names: Vec<String> = ct.iter().map(|c| c["name"].as_str().unwrap().into()).collect();
         let mut start = vec![0];

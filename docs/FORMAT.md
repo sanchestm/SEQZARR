@@ -74,6 +74,32 @@ The fast and archive profiles store the tag `XX` in these parts, each present on
 RG is stored here only for reads whose read group differs from that of their fragment. An XA value is split only when putting
 the parts together gives exactly the same text.
 
+## Proteins
+
+The optional folder `proteins/` holds one protein FASTA. Like a batch of appended samples it is a store of its own, with its own hashes
+and content ID, listed as a group in the root `zarr.json`; adding it changes nothing else. `attributes.seqzarr` of the group gives
+`letters` (what each residue number means), `block` (256, proteins per entry of the `*_ptr` arrays), `proteins` (how many) and
+`line_width` of the FASTA. Codecs, checksums and shards are those of the reads.
+
+| Path | Content |
+| --- | --- |
+| `residue` | Amino acids seen for the first time, protein after protein |
+| `length`, `n_copy` | Per protein: residues, and stretches copied from `residue` |
+| `copy_after`, `copy_length` | Per copy: new residues before it, and its length |
+| `copy_step` | Per copy: its place in `residue` minus the expected place, zigzag coded (0, -1, 1, -2, ...) |
+| `id`, `description` | Names, and the rest of the header lines with the space before it, one per line |
+| `n_case`, `case_length` | Only when there are small letters: lengths of capital, small, capital, ... stretches of each protein |
+| `*_ptr` | Where each block of proteins starts in the arrays above, and the end |
+
+A protein is `copy_after` new residues, then a copy, and so on, and then the new residues still missing to its `length`. New residues
+follow each other in `residue`, for each block from its `residue_ptr`. The expected place of a copy is the end of the copy before
+it plus its `copy_after`. For the first copy of a protein, the place of the first copy of the last protein with copies in the same
+block, minus the `copy_after` of that copy, stands in for the end of the copy before it; at the start of a block it is 0.
+Copies always lie in `residue`, so none needs another one.
+
+The content ID of the reads does not cover the proteins. A store that holds only proteins has the layout `proteins` and nothing
+else in its root. The store version stays the same, because readers that do not know the group ignore it.
+
 ## Content ID
 
 `content_id` is a BLAKE3 hash over the plain values, so it is the same in every profile. Each file also has its own hash.
@@ -99,6 +125,10 @@ Readers refuse stores of a later version than they know. SeqZarr up to 0.5.0 doe
 have batches, ambiguous bases or a genome of more than 2³² bases. All others say 0.3, which SeqZarr 0.6 reads too.
 
 `attributes.seqzarr.dropped_duplicates` counts the reads left out of each sample by `--drop-duplicates`; null when not asked for.
+
+`attributes.seqzarr.genome` is null, or tells which named genome `ingest` used: `name`, and `chosen`, either `"by name"` or
+`"from the reads"`. The latter comes with `found`, the share of the looked up 21-mers that it has, and `next`, the same for the
+genome that fitted second best. It is for information only.
 
 With reduced qualities, `attributes.seqzarr.usual_quality` lists for each sample the value that stands for unremarkable
 qualities. Stores without it use 37.

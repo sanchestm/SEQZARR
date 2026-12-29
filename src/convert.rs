@@ -40,6 +40,8 @@ pub struct Opts {
     pub drop_tags: Vec<String>,
     /// Leave out reads marked as duplicates.
     pub drop_duplicates: bool,
+    /// Which genome this is, when it was given by name or recognised from the reads.
+    pub genome: Value,
 }
 /// Where new samples go: into a new store, or next to those of an existing one.
 #[derive(Clone, Copy)]
@@ -2077,7 +2079,7 @@ pub fn run(mut src: Vec<Source>, names: &[String], to: Target, o: &Opts) -> Vec<
     let version = if big || st.root.join("ambiguous").is_dir() { NEWEST } else { VERSION };
     let ask =
         json!({"quality_policy":o.policy_text,"correct":o.correct,"consensus":o.consensus,"by_depth":o.auto_fallback});
-    st.finish(json!({"seqzarr":{"version":version,"asked":ask,"layout":"short","read_length":fixed_len,"reads_per_chunk":RC,"window":o.window,"pair_distance":dist,"base_differences":if graph {"branches"} else {"list"},"placement":if frags {"fragments"} else if coded {"pair_codes"} else {"plain"},"contigs":contigs,"reference":if known.is_some() {"store"} else if o.embed_ref {"embedded"} else {"external"},
+    st.finish(json!({"seqzarr":{"version":version,"asked":ask,"layout":"short","read_length":fixed_len,"reads_per_chunk":RC,"window":o.window,"pair_distance":dist,"base_differences":if graph {"branches"} else {"list"},"placement":if frags {"fragments"} else if coded {"pair_codes"} else {"plain"},"contigs":contigs,"genome":o.genome,"reference":if known.is_some() {"store"} else if o.embed_ref {"embedded"} else {"external"},
         "samples":names,"headers":src.iter().map(|b| b.header.clone()).collect::<Vec<_>>(),"rg_ids":rgs.iter().map(|r| String::from_utf8_lossy(r).trim_end_matches('\0').to_string()).collect::<Vec<_>>(),"tag_sets":text(&sdict.1),"quality_policy":policy_text,"usual_quality":if auto || matches!(asked, Quals::Sites { .. }) { json!(usual) } else { Value::Null },
         "base_correction":correct.map(|p| json!({"min_probability":p,"undo_log":o.undo_log,"measured_error_rate":fix.err[..42].iter().map(|x| (x * 1e6).round() / 1e6).collect::<Vec<_>>()})),"dropped_tags":o.drop_tags,"dropped_duplicates":if o.drop_duplicates { json!(src.iter().map(|s| s.skipped).collect::<Vec<_>>()) } else { Value::Null },"read_names":if o.names {"exact"} else {"row"},
         "runs":text(&pdict.1).iter().map(|t| { let f: Vec<&str> = t.split(':').collect(); json!({"instrument":f[0],"run":f.get(1),"flowcell":f.get(2)}) }).collect::<Vec<_>>(),

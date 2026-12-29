@@ -16,6 +16,8 @@ pub enum Profile {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Plain,
+    /// Written like Plain, but as zstd at its strongest: names and descriptions, which are small and rarely written.
+    Text,
     Qual,
 }
 
@@ -54,6 +56,7 @@ impl Store {
             "headers",
             "selection",
             "reads",
+            "proteins",
             "templates",
             "pairs",
             "sub",
@@ -114,11 +117,11 @@ impl Store {
         let crc = json!({"name":"crc32c"}); // every chunk carries its own checksum
         match (self.profile, kind) {
             (Profile::Open, _) => json!([bytes, {"name":"zstd","configuration":{"level":9,"checksum":false}}, crc]),
-            (Profile::Fast, Kind::Plain) => json!([{"name":"seqzarr.packfast","configuration":{}}, crc]),
+            (Profile::Fast, Kind::Plain | Kind::Text) => json!([{"name":"seqzarr.packfast","configuration":{}}, crc]),
             (Profile::Fast, Kind::Qual) => {
                 json!([{"name":"seqzarr.qualfast","configuration":{"tables":"models/qual_fast","id":self.fast.as_ref().map(|f| model_id(&f.to_bytes(), &f.alpha))}}, crc])
             }
-            (Profile::Archive, Kind::Plain) => json!([{"name":"seqzarr.pack","configuration":{}}, crc]),
+            (Profile::Archive, Kind::Plain | Kind::Text) => json!([{"name":"seqzarr.pack","configuration":{}}, crc]),
             (Profile::Archive, Kind::Qual) => {
                 json!([{"name":"seqzarr.qual","configuration":{"prior": if self.prior.is_some() {"models/qual_prior"} else {""},"id":self.prior.as_ref().map(|p| model_id(&p.0.to_bytes(), &p.1))}}, crc])
             }
@@ -126,6 +129,11 @@ impl Store {
     }
     fn encode(&self, c: &[u8], kind: Kind, w: usize, l: usize) -> Vec<u8> {
         let mut e = match (self.profile, kind) {
+            (Profile::Fast | Profile::Archive, Kind::Text) => {
+                let mut e = vec![5]; // zstd, in both codecs
+                e.extend(zstd::bulk::compress(c, 19).unwrap());
+                e
+            }
             (Profile::Fast, Kind::Plain) => pack_fast(c, w),
             (Profile::Fast, Kind::Qual) => self.fast.as_ref().unwrap().encode(c, l),
             (Profile::Open, _) => zstd::bulk::compress(c, 9).unwrap(),
@@ -511,7 +519,7 @@ impl Reader {
                 sizes.map(|(k, v)| (format!("{inside}{k}"), v.as_u64().unwrap())).collect()
             };
             let mut all = sizes(&meta["attributes"], "");
-            for b in batches(&meta) {
+            for b in batches(&meta).into_iter().chain(["proteins".into()]) {
                 all.extend(sizes(&meta["consolidated_metadata"]["metadata"][&b]["attributes"], &format!("{b}/")))
             }
             let sizes = all.into_iter().collect();
@@ -581,6 +589,20 @@ impl Reader {
             Reader::ready(self.id.clone(), self.root.join(&b), format!("{b}/"), self.far.clone(), meta)
         };
         names.into_iter().zip(own).zip(attrs).collect::<Vec<_>>().into_par_iter().map(one).collect()
+    }
+    /// Reader of the proteins in this store. It shares the connection and cache.
+    pub fn proteins(&self) -> Option<Reader> {
+        let all = self.meta["consolidated_metadata"]["metadata"].as_object()?;
+        let attrs = all.get("proteins")?["attributes"].clone();
+        let v = attrs["seqzarr"]["version"].as_str().unwrap_or("?");
+        assert!(
+            readable(v),
+            "the proteins have format version {v}, and this SeqZarr reads versions up to {NEWEST}: install a newer SeqZarr"
+        );
+        let own = all.iter().filter_map(|(k, v)| Some((k.strip_prefix("proteins/")?.to_string(), v.clone())));
+        let own: serde_json::Map<String, Value> = own.collect();
+        let meta = json!({"attributes":attrs,"consolidated_metadata":{"metadata":own}});
+        Some(Reader::ready(self.id.clone(), self.root.join("proteins"), "proteins/".into(), self.far.clone(), meta))
     }
     /// All bytes of one file of the store.
     pub fn whole(&self, file: &str) -> Result<Vec<u8>, String> {

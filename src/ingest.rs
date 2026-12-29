@@ -1,6 +1,11 @@
-//! FASTQ into a store without an aligner and without holding the reads. Pairs are read and placed in batches, sorted in
+//! FASTQ into a store without an aligner and without holding the reads. Reads or pairs are read and placed in batches, sorted in
 //! runs on disk, and merged while the store is written, so memory does not grow with the number or size of the samples.
-use crate::{bam::*, convert::*, map::Index, store::*};
+use crate::{
+    bam::*,
+    convert::*,
+    map::{Hit, Index},
+    store::*,
+};
 use rayon::prelude::*;
 use std::{
     cmp::Reverse,
@@ -14,17 +19,17 @@ use std::{
 const BLOCK: usize = 1 << 16;
 
 /// Reads of a plain or gzipped FASTQ file, in batches.
-struct Fastq {
+pub(crate) struct Fastq {
     path: PathBuf,
     f: Box<dyn BufRead + Send>,
 }
 /// Text of some reads, and where each line ends.
-struct Batch {
+pub(crate) struct Batch {
     text: Vec<u8>,
     ends: Vec<usize>,
 }
 impl Fastq {
-    fn open(p: &Path) -> Self {
+    pub(crate) fn open(p: &Path) -> Self {
         let fail = |e| -> ! { panic!("{}: {e}", p.display()) };
         let mut f = BufReader::with_capacity(1 << 18, File::open(p).unwrap_or_else(|e| fail(e)));
         let gz = f.fill_buf().unwrap_or_else(|e| fail(e)).starts_with(&[31, 139]);
@@ -36,7 +41,7 @@ impl Fastq {
         Fastq { path: p.into(), f }
     }
     /// The next `n` reads, fewer at the end of the file.
-    fn batch(&mut self, n: usize) -> Batch {
+    pub(crate) fn batch(&mut self, n: usize) -> Batch {
         let mut b = Batch { text: vec![], ends: Vec::with_capacity(4 * n) };
         while b.ends.len() < 4 * n {
             let k = self.f.read_until(b'\n', &mut b.text);
@@ -53,11 +58,11 @@ impl Fastq {
     }
 }
 impl Batch {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.ends.len() / 4
     }
     /// Line `k` of read `i`: name, bases, plus sign, qualities.
-    fn line(&self, i: usize, k: usize) -> &[u8] {
+    pub(crate) fn line(&self, i: usize, k: usize) -> &[u8] {
         let j = 4 * i + k;
         &self.text[if j == 0 { 0 } else { self.ends[j - 1] + 1 }..self.ends[j]]
     }
@@ -181,15 +186,13 @@ impl Drop for Temp {
     }
 }
 
-/// Raw paired FASTQ straight into a store: place each pair by syncmers, sort, encode. No aligner and no BAM on disk.
-pub fn ingest(
-    pairs: &[(PathBuf, PathBuf)],
-    names: &[String],
-    to: Target,
-    o: &Opts,
-) -> (Vec<(String, usize)>, usize, usize) {
+/// FASTQ files of a sample: read 1 and read 2, or one file of reads without mates.
+pub type Files = (PathBuf, Option<PathBuf>);
+
+/// Raw FASTQ straight into a store: place each read or pair by syncmers, sort, encode. No aligner and no BAM on disk.
+pub fn ingest(files: &[Files], names: &[String], to: Target, o: &Opts) -> (Vec<(String, usize)>, usize, usize) {
     // a file that is missing should not be noticed hours later
-    for p in pairs.iter().flat_map(|p| [&p.0, &p.1]) {
+    for p in files.iter().flat_map(|p| [Some(&p.0), p.1.as_ref()]).flatten() {
         Fastq::open(p);
     }
     let mut rf = to.genome();
@@ -202,16 +205,16 @@ pub fn ingest(
     let temp = Temp::create(to.store(), o);
     let n = (o.sort_bytes / 2048).clamp(256, 65536);
     let (mut placed, mut total) = (0, 0);
-    let src: Vec<Source> = pairs
+    let src: Vec<Source> = files
         .iter()
         .zip(names)
         .enumerate()
         .map(|(i, ((a, b), name))| {
             let id = name.clone();
-            let (mut a, mut b) = (Fastq::open(a), Fastq::open(b));
+            let (mut a, mut b) = (Fastq::open(a), b.as_ref().map(|b| Fastq::open(b)));
             let mut read = || {
-                let (x, y) = rayon::join(|| a.batch(n), || b.batch(n));
-                assert_eq!(x.len(), y.len(), "mates differ in number");
+                let (x, y) = rayon::join(|| a.batch(n), || b.as_mut().map(|b| b.batch(n)));
+                assert!(y.as_ref().is_none_or(|y| x.len() == y.len()), "mates differ in number");
                 (x, y)
             };
             let mut runs = Runs::create(temp.0.join(i.to_string()));
@@ -221,8 +224,12 @@ pub fn ingest(
                 // place one batch while the next is being read
                 let (new, next) = rayon::join(
                     || -> Vec<Vec<u8>> {
-                        let (x, y) = &now;
-                        (0..x.len()).into_par_iter().flat_map_iter(|i| place(&ix, &rf, &id, [x, y], i)).collect()
+                        let x = &now.0;
+                        let all = (0..x.len()).into_par_iter();
+                        match &now.1 {
+                            Some(y) => all.flat_map_iter(|i| place(&ix, &rf, &id, [x, y], i)).collect(),
+                            None => all.map(|i| place_single(&ix, &rf, &id, x, i)).collect(),
+                        }
                     },
                     &mut read,
                 );
@@ -253,32 +260,66 @@ fn nibble(b: u8) -> u8 {
         .position(|&x| x == b)
         .map_or_else(|| panic!("{:?} in a FASTQ file is not a base", b as char), |i| i as u8 + 1)
 }
+/// Contig, position, CIGAR, whether on the reverse strand, and mapping quality.
+struct Spot(i32, i32, Vec<u32>, bool, u8);
+impl Spot {
+    fn new(z: Hit, len: u32, rf: &Reference) -> Self {
+        let t = z.contig as usize;
+        let [left, right] = z.clip.map(|x| x as u32);
+        let (l, cut) = (len - left - right, z.cut as u32);
+        let gap = z.gap.unsigned_abs() as u32;
+        let parts = match z.gap {
+            0 => [(left, 4), (l, 0), (0, 0), (0, 0), (right, 4)],
+            1.. => [(left, 4), (cut, 0), (gap, 2), (l - cut, 0), (right, 4)],
+            _ => [(left, 4), (cut, 0), (gap, 1), (l - cut - gap, 0), (right, 4)],
+        };
+        let cigar = parts.iter().filter(|x| x.0 > 0).map(|x| x.0 << 4 | x.1).collect();
+        Spot(t as i32, (z.pos - rf.start[t]) as i32, cigar, z.rev, z.mapq)
+    }
+}
+/// A BAM record of a read as it is in the FASTQ file: `at` is contig, position, mapping quality and flag, `mate` its mate's
+/// contig and position and the template length.
+fn record(
+    at: (i32, i32, u8, u16),
+    mate: (i32, i32, i32),
+    name: &[u8],
+    cigar: &[u32],
+    read: &[u8],
+    qual: &[u8],
+    id: &str,
+) -> Vec<u8> {
+    let rev = at.3 & 16 != 0;
+    let seq: Vec<u8> = if rev { read.iter().rev().map(|&x| complement(x)).collect() } else { read.into() };
+    let mut q: Vec<u8> = qual.iter().map(|b| b - 33).collect();
+    if rev {
+        q.reverse()
+    }
+    let tag: Vec<u8> = b"RGZ".iter().copied().chain(id.bytes()).chain([0]).collect();
+    build(at.0, at.1, at.2, at.3, mate.0, mate.1, mate.2, name, cigar, &seq, &q, &tag)
+}
+/// Name of read i, without what follows a space and without /1.
+fn name(b: &Batch, i: usize) -> &[u8] {
+    let n = b.line(i, 0)[1..].split(|b| *b == b' ').next().unwrap();
+    n.strip_suffix(b"/1").unwrap_or(n)
+}
+/// The BAM record of read i of a file without mates.
+fn place_single(ix: &Index, rf: &Reference, id: &str, b: &Batch, i: usize) -> Vec<u8> {
+    let read: Vec<u8> = b.line(i, 1).iter().map(|&b| nibble(b)).collect();
+    let s: Vec<u8> = read.iter().map(|&x| CODE[x as usize]).collect();
+    let (at, cigar) = match ix.single(&s).map(|z| Spot::new(z, s.len() as u32, rf)) {
+        Some(m) => ((m.0, m.1, m.4, m.3 as u16 * 16), m.2),
+        None => ((-1, -1, 0, 4), vec![]),
+    };
+    record(at, (-1, -1, 0), name(b, i), &cigar, &read, b.line(i, 3), id)
+}
 /// Both BAM records of pair i.
 fn place(ix: &Index, rf: &Reference, id: &str, mates: [&Batch; 2], i: usize) -> Vec<Vec<u8>> {
     let read = mates.map(|b| b.line(i, 1).iter().map(|&b| nibble(b)).collect::<Vec<u8>>());
     let s = [0, 1].map(|k| read[k].iter().map(|&x| CODE[x as usize]).collect::<Vec<u8>>());
     let ql = mates.map(|b| b.line(i, 3));
-    let nm = mates[0].line(i, 0)[1..].split(|b| *b == b' ').next().unwrap();
-    let nm = nm.strip_suffix(b"/1").unwrap_or(nm);
+    let nm = name(mates[0], i);
     let h = ix.pair(&s[0], &s[1]);
-    let loc: Vec<Option<(i32, i32, Vec<u32>, bool, u8)>> = (0..2)
-        .map(|k| {
-            h[k].map(|z| {
-                let t = z.contig as usize;
-                let l = s[k].len() as u32;
-                let cg = if z.gap == 0 {
-                    vec![l << 4]
-                } else if z.gap > 0 {
-                    vec![(z.cut as u32) << 4, (z.gap as u32) << 4 | 2, (l - z.cut as u32) << 4]
-                } else {
-                    let g = -z.gap as u32;
-                    vec![(z.cut as u32) << 4, g << 4 | 1, (l - z.cut as u32 - g) << 4]
-                };
-                let p = (z.pos - rf.start[t]) as i32;
-                (t as i32, p, cg, z.rev, z.mapq)
-            })
-        })
-        .collect();
+    let loc = [0, 1].map(|k| h[k].map(|z| Spot::new(z, s[k].len() as u32, rf)));
     (0..2)
         .map(|k| {
             let (me, mt) = (&loc[k], &loc[1 - k]);
@@ -318,15 +359,8 @@ fn place(ix: &Index, rf: &Reference, id: &str, mates: [&Batch; 2], i: usize) -> 
             } else {
                 0
             };
-            let rev = fl & 16 != 0;
-            let sq: Vec<u8> =
-                if rev { read[k].iter().rev().map(|&x| complement(x)).collect() } else { read[k].clone() };
-            let mut q: Vec<u8> = ql[k].iter().map(|b| b - 33).collect();
-            if rev {
-                q.reverse()
-            }
-            let tg: Vec<u8> = b"RGZ".iter().copied().chain(id.bytes()).chain([0]).collect();
-            build(t, p, me.as_ref().map_or(0, |m| m.4), fl, t2, p2, tl, nm, cg, &sq, &q, &tg)
+            let mapq = me.as_ref().map_or(0, |m| m.4);
+            record((t, p, mapq, fl), (t2, p2, tl), nm, cg, &read[k], ql[k], id)
         })
         .collect()
 }
