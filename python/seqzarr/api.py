@@ -40,8 +40,13 @@ def _options(mode, profile, qual, correct, undo_log, keep_tags, embed_reference,
     return o
 
 
+def _sorting(temp, sort_mb):
+    return [f"--sort-mb={sort_mb}", *([f"--temp={os.fspath(temp)}"] if temp else [])]
+
+
 def convert(store, reference, bams, *, mode="default", profile="fast", qual=None, correct=None, undo_log=True,
-            keep_tags=False, embed_reference=True, window=None, read_length=None, drop_duplicates=False):
+            keep_tags=False, embed_reference=True, window=None, read_length=None, drop_duplicates=False,
+            temp=None, sort_mb=512):
     """Convert coordinate-sorted BAMs, one per sample, into one store.
 
     mode: "default" is lossy (qualities only where they can matter, likely errors corrected, XA/XS and names dropped);
@@ -53,19 +58,35 @@ def convert(store, reference, bams, *, mode="default", profile="fast", qual=None
     """
     bams = [bams] if isinstance(bams, (str, os.PathLike)) else list(bams)
     _run("convert", store, reference, *bams,
-         *_options(mode, profile, qual, correct, undo_log, keep_tags, embed_reference, window, read_length, drop_duplicates))
+         *_options(mode, profile, qual, correct, undo_log, keep_tags, embed_reference, window, read_length, drop_duplicates),
+         *_sorting(temp, sort_mb))
 
 
 def ingest(store, reference, fastqs, *, mode="default", profile="fast", qual=None, correct=None, undo_log=True,
-           window=None, read_length=None, temp=None, sort_mb=512):
+           embed_reference=True, window=None, read_length=None, temp=None, sort_mb=512):
     """Place paired FASTQ files on the genome and store them. fastqs: {sample: (R1, R2)}.
 
     Reads wait on disk, sorted and compressed, until all samples are placed: in the folder `temp`, or else next to the store.
     sort_mb: memory for sorting them.
     """
     a = [x for name, (r1, r2) in fastqs.items() for x in (name, r1, r2)]
-    _run("ingest", store, reference, *a, *_options(mode, profile, qual, correct, undo_log, False, True, window, read_length),
-         f"--sort-mb={sort_mb}", *([f"--temp={os.fspath(temp)}"] if temp else []))
+    _run("ingest", store, reference, *a, *_options(mode, profile, qual, correct, undo_log, False, embed_reference, window, read_length),
+         *_sorting(temp, sort_mb))
+
+
+def append(store, samples, *, fasta=None, read_length=None, temp=None, sort_mb=512):
+    """Add samples to a store: BAMs, or paired FASTQ files as {sample: (R1, R2)}.
+
+    They are stored in the same way as the samples that are there: same mode, profile and options. Nothing that is stored
+    already is changed or rewritten, so row numbers stay valid, and an interrupted append leaves the store as it was. New
+    reads are judged together with stored ones, so even a few samples are corrected and compressed well.
+    fasta: the genome, only for stores made with embed_reference=False.
+    """
+    pairs = isinstance(samples, dict)
+    files = [x for name, (r1, r2) in samples.items() for x in (name, r1, r2)] if pairs else samples
+    files = [files] if isinstance(files, (str, os.PathLike)) else list(files)
+    _run("append", store, *files, *(["--fastq"] if pairs else []), *([f"--reference={os.fspath(fasta)}"] if fasta else []),
+         *([f"--read-length={read_length}"] if read_length else []), *_sorting(temp, sort_mb))
 
 
 def export(store, out, sample=None, *, reference=None, original=False):

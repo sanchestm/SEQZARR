@@ -49,7 +49,8 @@ def pack(store, out):
     # The reader starts with the end of the file. What opening needs goes there: the root metadata, then the small indexes.
     def place(p):
         size, name = p.stat().st_size, p.relative_to(store).as_posix()
-        tier = 3 if name == "zarr.json" else 0 if size > 1 << 16 else 2 if name.startswith(("index/", "headers/", "models/")) else 1
+        part = name.split("/", 2)[-1] if name.startswith("batches/") else name
+        tier = 3 if name == "zarr.json" else 0 if size > 1 << 16 else 2 if part.startswith(("index/", "headers/", "models/")) else 1
         return tier, -size, name
     files = sorted((p for p in store.rglob("*") if p.is_file()), key=place)
     part = out.with_name(out.name + ".part")

@@ -56,7 +56,7 @@ def test_stores_of_a_later_format_are_refused(cohort, tmp_path):
     seqzarr.convert(store, cohort["fasta"], cohort["bams"][:2], mode="lossless")
     text = (store / "zarr.json").read_text()
     meta = json.loads(text)
-    for version, fine in (("0.1", True), ("0.2", True), ("0.3", True), ("0.4", False), ("0.10", False), ("1.0", False)):
+    for version, fine in (("0.1", True), ("0.2", True), ("0.3", True), ("0.4", True), ("0.5", False), ("0.10", False), ("1.0", False)):
         meta["attributes"]["seqzarr"]["version"] = version
         (store / "zarr.json").write_text(json.dumps(meta))
         if fine:

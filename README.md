@@ -37,6 +37,8 @@ r = ds.seqzarr.region("chr1:4,000,001-4,010,000", sample=["rat1", "rat2"])  # re
 r.seq.values, r.qual.values                # bases as 0-4 = A C G T N, and qualities, in sequencing order
 r.mapq.groupby("sample").mean()            # ordinary xarray from here on
 
+seqzarr.append("rats.zarr", ["rat3.bam", "rat4.bam"])   # add samples later; nothing that is stored is rewritten
+
 seqzarr.export("rats.zarr", "rat1_again.bam", "rat1")   # back to BAM
 seqzarr.find("rats.zarr", "ACGTTGCA...")             # where a sequence occurs and which samples cover it
 
@@ -48,7 +50,7 @@ xr.align(a, genotypes, join="inner")                 # lines up with any table t
 seqzarr.counts("small.zarr", "counts.zarr")          # allele counts; xr.open_zarr() reads them without this package
 ```
 
-The same on the shell: `seqzarr convert OUT.zarr REF.fa A.bam B.bam --lossless` and
+The same on the shell: `seqzarr convert OUT.zarr REF.fa A.bam B.bam --lossless`, `seqzarr append OUT.zarr C.bam` and
 `seqzarr ingest OUT.zarr REF.fa rat1 R1.fq.gz R2.fq.gz rat2 R1.fq.gz R2.fq.gz --lossless`. Run `seqzarr` alone for all commands.
 
 ## Working in xarray
@@ -86,6 +88,34 @@ p = r.ref_pos.values; np.bincount(p[p >= 0])           # depth at every genome p
   base sequenced. On reverse-strand reads (`r.reverse`) it is the rightmost base on the genome.
 - `seq`, `qual` and `ref_pos` are read x cycle tables in that order. `ref_pos` gives the genome position of each base.
 - **Analyse qualities only in a `lossless` or `exact` store.** The default replaces most qualities by one usual value, such as 37.
+
+## Adding samples
+
+```python
+seqzarr.append("rats.zarr", ["rat3.bam", "rat4.bam"])
+seqzarr.append("rats.zarr", {"rat5": ("rat5_R1.fq.gz", "rat5_R2.fq.gz")})     # or FASTQ
+```
+
+The new samples get the mode, profile and options of the store, and no genome file is needed when the store holds its genome.
+They become a batch: a folder of their own in `rats.zarr/batches/`. The store still opens and behaves as one.
+
+- **Nothing that is stored is rewritten.** Only the root `zarr.json` is replaced, at the very end. An append that is interrupted
+  leaves the store as it was, and row numbers and variants stay valid.
+- **New reads are judged with the stored ones**, so a few new samples are corrected and compressed about as well as many. In
+  the default mode this looks at up to about 60 stored reads at every position, which takes about 10 minutes of one core per billion
+  bases of genome, however few samples are added. Lossless and exact stores skip it.
+- **Add samples in groups when you can**, because those of one call share chunks. For 240 human samples at 0.9× over 3 Mb, the
+  default store takes 14.0 MB at once, 14.0 MB as 180 + 60 samples, and 15.3 MB when the last 60 are added one by one. That last
+  one opens in 0.4 s instead of 0.03 s, regions across all samples read about 20% slower, and allele counts about 6 times.
+- For a store in the cloud, append to a copy on disk, then upload the new folder in `batches/`, and `zarr.json` last. Make
+  packed stores again with `seqzarr.pack`.
+- One append at a time. A second one that finishes later is refused and leaves the store alone.
+
+## Your files are safe
+
+No command deletes or changes its inputs. An output path that is also an input, or a folder that holds one, is refused.
+Converting to a folder that already holds a SeqZarr store replaces that store, and exporting to a file that exists replaces
+the file.
 
 ## Stores in the cloud
 
@@ -145,7 +175,13 @@ Measured with 64 simulated rats at 0.5× over 10 Mb, from a local web server wit
 
 ## Order of the data
 
-Rows are sorted by genome window (250 kb), then sample, then position. The converter enforces this and refuses unsorted BAMs.
+Rows are sorted by genome window (250 kb), then sample, then position. Samples that were appended follow as another block of the
+same kind. A chunk holds 4,096 or 16,384 rows, so at low coverage several neighbouring samples share it.
+
+BAMs should be sorted by position. If some are not, a warning lists them with the commands that sort them, and they are sorted on
+the way. This took a third more time in a test and needs about the size of the BAM as free space (`temp=` names the folder).
+`mode="exact"` refuses them, because it keeps the order of the file.
+
 Milliseconds to select and load bases and qualities, 64 samples, two cores:
 
 | `window` | 1 sample, 10 kb | 1 sample, 1 Mb | 1 sample, everything | All samples, 10 kb | All samples, 1 Mb |
@@ -168,6 +204,10 @@ Pass BAMs in the order you will select them, such as by family or batch, because
 **The default is lossy.** Rounded qualities cannot be recovered. Do not use it to search for new mutations: error correction
 also removes a real mutation that is seen in one read only. With fewer than about 10 reads pooled at each position, the default
 keeps all qualities and corrects nothing, and says so.
+
+Ambiguous bases such as R (A or G) are kept in every mode, with the bases that each one allows. `ds.sequence` and exported files
+show the letter, while `ds.seq` has 4 there, as for N. With error correction, an N or an ambiguous base becomes the cohort's common
+base when it allows that base and at least 3 other reads show it. This is marked and can be undone like any other correction.
 
 Reads marked as duplicates by samtools or Picard are kept, mark included. `drop_duplicates=True` (`--drop-duplicates`) leaves them
 out for good, which made stores of 36× human genomes with 8-11% duplicates 11-14% smaller. **Do not use it for ddGBS, other
@@ -220,12 +260,14 @@ Stores written by older versions keep their size until they are converted again.
 
 ## Limits
 
-- Short reads only, up to 1,000 bases. Stops on ambiguous bases other than N.
-- BAMs must be coordinate-sorted and aligned to the same genome. The FASTA may list its contigs in another order.
-- One store per conversion: no appending or resuming yet.
+- Short reads only, up to 1,000 bases.
+- All samples of a store must be aligned to the same genome. The FASTA may list its contigs in another order.
+- Appending needs the store in a folder on disk, not behind a link or packed. Batches cannot be merged or removed yet: convert
+  again for that. A conversion that is interrupted starts over.
 - Links were tested against local servers, one of them imitating S3 with private buckets and signed links, not yet with a store in
   a real S3 bucket.
-- `ingest` (FASTQ without an aligner) allows one gap per read, no clipping or split reads, and genomes under 4.29 Gb.
+- `ingest` (FASTQ without an aligner) allows one gap per read, and no clipping or split reads. Genomes above 4.29 Gb work, but were
+  tested with one simulated genome of 4.5 Gb only. Expect about 4 bytes of memory per base of the genome.
 - Opening a fast or archive store with plain `xr.open_zarr` needs `seqzarr.load_models(STORE)` first (a folder,
   packed store or link), and shows only stored columns. Use `xr.open_dataset`.
 

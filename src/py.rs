@@ -1,8 +1,7 @@
 //! Python bindings: chunk codecs for zarr-python and the virtual base matrix for xarray.
-use crate::{codec::*, query::Rows, rans::*, remote::*, store::Cohort, zarr::Reader};
+use crate::{codec::*, joined::Joined, query::Rows, rans::*, remote::*, zarr::Reader};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods};
 use pyo3::{prelude::*, types::PyBytes};
-use rayon::prelude::*;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 /// Run Rust code without the GIL and turn a panic into a Python RuntimeError.
@@ -44,14 +43,26 @@ fn models<'p>(
 ) -> PyResult<Vec<(String, String, Vec<u8>, Bound<'p, PyBytes>)>> {
     let a = access(options);
     let found = guard(py, || {
-        let z = Reader::open_with(&path, &a, None);
-        let one = |n: &str| {
+        let mut z = Reader::open_with(&path, &a, None);
+        let mut all = z.batches();
+        all.insert(0, z);
+        let one = |z: &Reader, n: &str| {
             let at = &z.arr(n)["attributes"];
             let id = at["id"].as_str().expect("model without an id").to_string();
             let alphabet = at["alphabet"].as_array().expect("model without an alphabet");
-            (n.to_string(), id, alphabet.iter().map(|x| x.as_u64().unwrap() as u8).collect::<Vec<u8>>(), z.all(n))
+            (
+                format!("{}{n}", z.inside),
+                id,
+                alphabet.iter().map(|x| x.as_u64().unwrap() as u8).collect::<Vec<u8>>(),
+                z.all(n),
+            )
         };
-        ["models/qual_prior", "models/qual_fast"].into_iter().filter(|n| z.has(n)).map(one).collect::<Vec<_>>()
+        let names = ["models/qual_prior", "models/qual_fast"];
+        all.iter()
+            .flat_map(|z| names.map(|n| (z, n)))
+            .filter(|x| x.0.has(x.1))
+            .map(|x| one(x.0, x.1))
+            .collect::<Vec<_>>()
     })?;
     Ok(found.into_iter().map(|(n, id, a, b)| (n, id, a, PyBytes::new(py, &b))).collect())
 }
@@ -116,7 +127,7 @@ impl Tables {
     }
 }
 #[pyclass(frozen, name = "Cohort")]
-struct PyCohort(Arc<Cohort>);
+struct PyCohort(Arc<Joined>);
 #[pymethods]
 impl PyCohort {
     #[new]
@@ -128,17 +139,15 @@ impl PyCohort {
         options: Option<HashMap<String, String>>,
     ) -> PyResult<Self> {
         let a = access(options);
-        guard(py, || PyCohort(Arc::new(Cohort::from_reader(Reader::open_with(&path, &a, None), fasta.as_deref()))))
+        guard(py, || PyCohort(Arc::new(Joined::from_reader(Reader::open_with(&path, &a, None), fasta.as_deref()))))
     }
     /// The same store with error corrections undone. Shares everything that is loaded already.
     fn as_sequenced(&self) -> Self {
-        let mut c = (*self.0).clone();
-        c.original = true;
-        PyCohort(Arc::new(c))
+        PyCohort(Arc::new((*self.0).clone().original(true)))
     }
-    /// The root metadata as JSON text.
-    fn meta(&self) -> String {
-        self.0.z.meta.to_string()
+    /// The root metadata as JSON text, and facts about all batches together.
+    fn meta(&self) -> (String, String) {
+        (self.0.parts[0].z.meta.to_string(), self.0.facts().to_string())
     }
     /// BAM header of one sample, by number.
     fn header(&self, py: Python, sample: usize) -> PyResult<String> {
@@ -148,7 +157,7 @@ impl PyCohort {
     /// Requests and bytes received so far; None for a local store.
     fn traffic(&self) -> Option<(u64, u64)> {
         use std::sync::atomic::Ordering::Relaxed;
-        let h = self.0.z.far.as_ref()?.files.web()?;
+        let h = self.0.parts[0].z.far.as_ref()?.files.web()?;
         Some((h.requests.load(Relaxed), h.bytes.load(Relaxed)))
     }
     fn cell_rows(&self, py: Python<'_>, windows: Vec<usize>, samples: Vec<usize>) -> PyResult<Vec<Rows>> {
@@ -168,17 +177,8 @@ impl PyCohort {
     fn n_reads<'p>(&self, py: Python<'p>, windows: Vec<usize>) -> PyResult<Bound<'p, PyArray2<i64>>> {
         let c = &self.0;
         let n = windows.len();
-        let v = guard(py, || {
-            c.run(|| {
-                c.ptr.warm(windows.iter().flat_map(|w| [w * c.ns, (w + 1) * c.ns]));
-                windows
-                    .iter()
-                    .flat_map(|&w| (0..c.ns).map(move |s| c.cell(w, s)))
-                    .map(|x| (x.1 - x.0) as i64)
-                    .collect::<Vec<_>>()
-            })
-        })?;
-        v.into_pyarray(py).reshape([n, c.ns])
+        let v = guard(py, || c.run(|| c.depth(&windows)))?;
+        v.into_pyarray(py).reshape([n, c.samples.len()])
     }
     #[allow(clippy::type_complexity)]
     fn estimate(
@@ -205,7 +205,7 @@ impl PyCohort {
             sequence.bytes().map(|b| b"acgt".iter().position(|&x| x == b | 32).map(|x| x as u8)).collect();
         let q = q.ok_or_else(|| pyo3::exceptions::PyValueError::new_err("the sequence may hold only A, C, G and T"))?;
         let r = guard(py, || self.0.run(|| crate::counts::find(&self.0, &q, mismatches)))?;
-        let rf = &self.0.rf;
+        let rf = &self.0.parts[0].rf;
         Ok(r.into_iter()
             .map(|(p, rev, m, cover, full)| {
                 let k = rf.start.partition_point(|&x| x <= p) - 1;
@@ -213,52 +213,56 @@ impl PyCohort {
             })
             .collect())
     }
+    /// Bases that stand for several possible ones, other than N: place among the given rows, offset in sequencing order,
+    /// and one bit for each of A, C, G and T.
+    #[allow(clippy::type_complexity)]
+    fn ambiguous(&self, py: Python<'_>, r: Vec<Rows>) -> PyResult<Vec<(usize, u16, u8)>> {
+        guard(py, || self.0.run(|| self.0.unsure(&r)))
+    }
     /// Columns for any number of row ranges, read in parallel and joined.
     fn seq<'p>(&self, py: Python<'p>, r: Vec<Rows>, l: usize) -> PyResult<Bound<'p, PyArray2<u8>>> {
         let n: usize = r.iter().map(|r| r.1 - r.0).sum();
-        guard(py, || self.0.run(|| self.0.many(&r, |a, b| self.0.seq_matrix(a, b, l))))?
-            .into_pyarray(py)
-            .reshape([n, l])
+        guard(py, || self.0.run(|| self.0.many(&r, |c, a, b| c.seq_matrix(a, b, l))))?.into_pyarray(py).reshape([n, l])
     }
     fn ref_positions<'p>(&self, py: Python<'p>, r: Vec<Rows>, l: usize) -> PyResult<Bound<'p, PyArray2<i32>>> {
         let n: usize = r.iter().map(|r| r.1 - r.0).sum();
-        guard(py, || self.0.run(|| self.0.many(&r, |a, b| self.0.ref_positions(a, b, l))))?
+        guard(py, || self.0.run(|| self.0.many(&r, |c, a, b| c.ref_positions(a, b, l))))?
             .into_pyarray(py)
             .reshape([n, l])
     }
     fn positions<'p>(&self, py: Python<'p>, r: Vec<Rows>) -> PyResult<Bound<'p, PyArray1<i32>>> {
-        Ok(guard(py, || self.0.run(|| self.0.many(&r, |a, b| self.0.place(a, b).0)))?.into_pyarray(py))
+        Ok(guard(py, || self.0.run(|| self.0.many(&r, |c, a, b| c.place(a, b).0)))?.into_pyarray(py))
     }
     fn flags<'p>(&self, py: Python<'p>, r: Vec<Rows>) -> PyResult<Bound<'p, PyArray1<u16>>> {
-        Ok(guard(py, || self.0.run(|| self.0.many(&r, |a, b| self.0.place(a, b).1)))?.into_pyarray(py))
+        Ok(guard(py, || self.0.run(|| self.0.many(&r, |c, a, b| c.place(a, b).1)))?.into_pyarray(py))
     }
     fn mates<'p>(&self, py: Python<'p>, r: Vec<Rows>) -> PyResult<Bound<'p, PyArray1<u32>>> {
-        Ok(guard(py, || self.0.run(|| self.0.many(&r, |a, b| self.0.place(a, b).2)))?.into_pyarray(py))
+        Ok(guard(py, || self.0.run(|| self.0.many(&r, |c, a, b| c.place(a, b).2)))?.into_pyarray(py))
     }
     fn int_tag<'p>(&self, py: Python<'p>, r: Vec<Rows>, name: &str) -> PyResult<Bound<'p, PyArray1<i32>>> {
-        Ok(guard(py, || self.0.run(|| self.0.many(&r, |a, b| self.0.int_tag(name, a, b))))?.into_pyarray(py))
+        Ok(guard(py, || self.0.run(|| self.0.many(&r, |c, a, b| c.int_tag(name, a, b))))?.into_pyarray(py))
     }
     /// Bytes of a stored column.
     fn column<'p>(&self, py: Python<'p>, r: Vec<Rows>, path: &str) -> PyResult<Bound<'p, PyArray1<u8>>> {
-        Ok(guard(py, || self.0.run(|| self.0.many(&r, |a, b| self.0.z.read(path, a, b))))?.into_pyarray(py))
+        Ok(guard(py, || self.0.run(|| self.0.column(path, &r)))?.into_pyarray(py))
     }
-    /// Base at genome offsets: the published one, or the cohort's most common one.
-    fn bases_at<'p>(&self, py: Python<'p>, at: Vec<usize>, common: bool) -> PyResult<Bound<'p, PyArray1<u8>>> {
-        let rf = &self.0.rf;
-        let f = |&g: &usize| if common { rf.common(g) } else { rf.published(g) };
-        Ok(guard(py, || {
-            self.0.run(|| {
-                rf.warm(at.iter().map(|&g| (g, g + 1)), true);
-                at.par_iter().map(f).collect::<Vec<u8>>()
-            })
-        })?
-        .into_pyarray(py))
+    /// Genome offset and second base of every variable site.
+    #[allow(clippy::type_complexity)]
+    fn sites<'p>(&self, py: Python<'p>) -> PyResult<(Bound<'p, PyArray1<i64>>, Bound<'p, PyArray1<u8>>)> {
+        let k = guard(py, || self.0.run(|| self.0.sites()))?;
+        let at: Vec<i64> = k.at.iter().map(|&x| x as i64).collect();
+        Ok((at.into_pyarray(py), k.second.clone().into_pyarray(py)))
+    }
+    /// Base at variable sites, given as ranges of site numbers: the published one, or the cohort's most common one.
+    fn site_bases<'p>(&self, py: Python<'p>, at: Vec<Rows>, common: bool) -> PyResult<Bound<'p, PyArray1<u8>>> {
+        let one = |r: &Rows| self.0.site_bases(r.0, r.1, common);
+        Ok(guard(py, || self.0.run(|| at.iter().flat_map(one).collect::<Vec<u8>>()))?.into_pyarray(py))
     }
     /// Distinct CIGARs as text, and how much genome each one covers.
     fn cigars(&self) -> (Vec<String>, Vec<u32>) {
-        let c = self.0.cigars();
+        let c: Vec<_> = self.0.cigars().collect();
         let text = |c: &Vec<u32>| String::from_utf8(crate::store::cigar_str(c)).unwrap();
-        (c.iter().map(text).collect(), c.iter().map(|c| crate::bam::ref_span(c) as u32).collect())
+        (c.iter().map(|c| text(c)).collect(), c.iter().map(|c| crate::bam::ref_span(c) as u32).collect())
     }
     #[pyo3(signature = (contigs, pos, samples, overlap, within))]
     fn select(

@@ -50,6 +50,7 @@ impl Store {
     pub fn create(root: &Path, profile: Profile) -> Self {
         const OURS: &[&str] = &[
             "zarr.json",
+            "batches",
             "headers",
             "selection",
             "reads",
@@ -70,6 +71,7 @@ impl Store {
             "corrections",
             "extra",
             "branch",
+            "ambiguous",
             "position",
             "contig",
             "common",
@@ -148,7 +150,10 @@ impl Store {
         attrs: Value,
     ) -> usize {
         let mut a = Arr::new(path, dt, cols, chunk, kind, fill, dims, attrs);
-        a.push(self, data);
+        // in pieces, so that a whole genome is not held a second time; they are multiples of any chunk
+        for piece in data.chunks(a.rb() * chunk << 10) {
+            a.push(self, piece)
+        }
         a.close(self)
     }
     pub fn group(&mut self, path: &str, attrs: Value) {
@@ -450,7 +455,9 @@ pub struct Reader {
     cache: Shards,
     pub root: PathBuf,
     /// Set for stores behind a link, and while a selection is being saved: chunks then go through a cache.
-    pub far: Option<Chunks>,
+    pub far: Option<std::sync::Arc<Chunks>>,
+    /// Folder of an appended batch inside its store, such as "batches/0001-5f3a/". Empty for the first samples.
+    pub inside: String,
     pub meta: Value,
     pub prior: Option<QualPrior>,
     pub fast: Option<Fast>,
@@ -459,12 +466,19 @@ pub struct Reader {
 /// Version of the store layout that is written, see docs/FORMAT.md. It must change with anything that older readers would
 /// misread, because they refuse stores of a later version.
 pub const VERSION: &str = "0.3";
+/// Version of a store that has batches, ambiguous bases or a genome of more than 4.29 Gb. Older readers would misread it.
+pub const NEWEST: &str = "0.4";
+/// Folders of the appended batches, oldest first.
+fn batches(meta: &Value) -> Vec<String> {
+    let b = meta["attributes"]["seqzarr"]["batches"].as_array().into_iter().flatten();
+    b.map(|x| x.as_str().expect("damaged list of batches").to_string()).collect()
+}
 fn readable(v: &str) -> bool {
     let n = |v: &str| -> Option<(u32, u32)> {
         let (a, b) = v.split_once('.')?;
         Some((a.parse().ok()?, b.parse().ok()?))
     };
-    n(v).is_some_and(|x| x <= n(VERSION).unwrap())
+    n(v).is_some_and(|x| x <= n(NEWEST).unwrap())
 }
 impl Reader {
     pub fn open(root: &Path) -> Self {
@@ -482,25 +496,36 @@ impl Reader {
         let v = meta["attributes"]["seqzarr"]["version"].as_str().unwrap_or("0.1");
         assert!(
             readable(v),
-            "{} has format version {v}, and this SeqZarr reads versions up to {VERSION}: install a newer SeqZarr",
+            "{} has format version {v}, and this SeqZarr reads versions up to {NEWEST}: install a newer SeqZarr",
             public(&at)
         );
         let spooled = spool.is_some();
-        // Names this very store. The content ID would not do: it is the same for every profile and chunk size of the same reads.
-        let id = blake3::hash(&text).to_hex()[..16].to_string();
+        // Names this very store, and stays when samples are appended. The content ID would not do: it is the same for every
+        // profile and chunk size of the same reads.
+        let files_known = &meta["attributes"]["seqzarr"]["integrity"]["files"];
+        let named = if files_known.is_object() { files_known.to_string().into_bytes() } else { text };
+        let id = blake3::hash(&named).to_hex()[..16].to_string();
         let far = (!direct || spooled).then(|| {
-            let a = &meta["attributes"]["seqzarr"]["integrity"];
-            let sizes = a["sizes"].as_object().into_iter().flatten();
-            let sizes = sizes.map(|(k, v)| (k.clone(), v.as_u64().unwrap())).collect();
+            let sizes = |a: &Value, inside: &str| -> Vec<(String, u64)> {
+                let sizes = a["seqzarr"]["integrity"]["sizes"].as_object().into_iter().flatten();
+                sizes.map(|(k, v)| (format!("{inside}{k}"), v.as_u64().unwrap())).collect()
+            };
+            let mut all = sizes(&meta["attributes"], "");
+            for b in batches(&meta) {
+                all.extend(sizes(&meta["consolidated_metadata"]["metadata"][&b]["attributes"], &format!("{b}/")))
+            }
+            let sizes = all.into_iter().collect();
             let log = spool.or_else(|| {
                 let d = access.cache_dir.as_ref()?;
                 Some(Log::open(d, &id).unwrap_or_else(|e| panic!("cache folder {}: {e}", d.display())))
             });
-            Chunks::new(files, sizes, access.cache_bytes.unwrap_or(256 << 20), log, spooled)
+            Chunks::new(files, sizes, access.cache_bytes.unwrap_or(256 << 20), log, spooled).into()
         });
+        Self::ready(id, root.into(), String::new(), far, meta)
+    }
+    fn ready(id: String, root: PathBuf, inside: String, far: Option<std::sync::Arc<Chunks>>, meta: Value) -> Self {
         let partial = meta["attributes"]["seqzarr"]["selection"].is_object();
-        let mut r =
-            Reader { id, cache: Default::default(), root: root.into(), far, meta, prior: None, fast: None, partial };
+        let mut r = Reader { id, cache: Default::default(), root, inside, far, meta, prior: None, fast: None, partial };
         r.warm(&[("models/qual_prior", 0, usize::MAX), ("models/qual_fast", 0, usize::MAX)]);
         if r.has("models/qual_prior") {
             r.prior = Some(QualPrior::from_bytes(&r.all("models/qual_prior")))
@@ -516,10 +541,51 @@ impl Reader {
         }
         r
     }
+    /// Readers of the samples that were appended to this store, batch by batch. They share its connection and cache.
+    pub fn batches(&mut self) -> Vec<Reader> {
+        let names = batches(&self.meta);
+        let all = self.meta["consolidated_metadata"]["metadata"].as_object_mut().unwrap();
+        let mut own: Vec<serde_json::Map<String, Value>> = vec![Default::default(); names.len()];
+        let mut attrs = vec![Value::Null; names.len()];
+        let mine = std::mem::take(all);
+        for (k, v) in mine {
+            if let Some(i) =
+                names.iter().position(|b| k.strip_prefix(&b[..]).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+            {
+                match k.get(names[i].len() + 1..) {
+                    Some(k) => drop(own[i].insert(k.into(), v)),
+                    None => attrs[i] = v["attributes"].clone(),
+                }
+            } else {
+                all.insert(k, v);
+            }
+        }
+        // a saved selection lists the sizes of all files in one place
+        let listed = &self.meta["attributes"]["seqzarr"]["integrity"]["sizes"];
+        for (b, a) in names.iter().zip(&mut attrs).filter(|x| x.1["seqzarr"]["integrity"]["sizes"].is_null()) {
+            let sizes = listed.as_object().into_iter().flatten();
+            let own: serde_json::Map<String, Value> = sizes
+                .filter_map(|(k, v)| Some((k.strip_prefix(&b[..])?.strip_prefix('/')?.to_string(), v.clone())))
+                .collect();
+            if !own.is_empty() {
+                a["seqzarr"]["integrity"]["sizes"] = Value::Object(own)
+            }
+        }
+        let one = |((b, own), attrs): ((String, _), Value)| {
+            let v = attrs["seqzarr"]["version"].as_str().unwrap_or("?").to_string();
+            assert!(
+                readable(&v),
+                "{b} has format version {v}, and this SeqZarr reads versions up to {NEWEST}: install a newer SeqZarr"
+            );
+            let meta = json!({"attributes":attrs,"consolidated_metadata":{"metadata":own}});
+            Reader::ready(self.id.clone(), self.root.join(&b), format!("{b}/"), self.far.clone(), meta)
+        };
+        names.into_iter().zip(own).zip(attrs).collect::<Vec<_>>().into_par_iter().map(one).collect()
+    }
     /// All bytes of one file of the store.
     pub fn whole(&self, file: &str) -> Result<Vec<u8>, String> {
         match &self.far {
-            Some(f) => f.files.whole(file),
+            Some(f) => f.files.whole(&format!("{}{file}", self.inside)),
             None => fs::read(self.root.join(file)).map_err(|e| e.to_string()),
         }
     }
@@ -548,8 +614,9 @@ impl Reader {
     }
     fn fetch(&self, far: &Chunks, p: &str, want: &[usize]) -> Vec<std::sync::Arc<Vec<u8>>> {
         let (chunk, shard, two) = self.grid(p);
+        let p = format!("{}{p}", self.inside);
         let file = |s: usize| if two { format!("{p}/c/{s}/0") } else { format!("{p}/c/{s}") };
-        far.chunks(p, want, shard / chunk, &file).unwrap_or_else(|e| panic!("{e}"))
+        far.chunks(&p, want, shard / chunk, &file).unwrap_or_else(|e| panic!("{e}"))
     }
     /// Bring rows of several arrays into the cache at once, instead of one round trip after another. Local stores skip it.
     pub fn warm(&self, want: &[(&str, usize, usize)]) {
@@ -681,6 +748,18 @@ impl Reader {
         } else {
             (first..=last).flat_map(|c| dec(c, find(c))).collect()
         }
+    }
+}
+impl Reader {
+    /// Genome offsets a..b of an array. They take 32 bits, or 64 in genomes of more than 4.29 Gb.
+    pub fn offsets(&self, p: &str, a: usize, b: usize) -> Vec<usize> {
+        self.wide(p, self.read(p, a, b))
+    }
+    pub fn wide(&self, p: &str, d: Vec<u8>) -> Vec<usize> {
+        if self.arr(p)["data_type"] == "uint64" {
+            return d.chunks_exact(8).map(|x| u64::from_le_bytes(x.try_into().unwrap()) as usize).collect();
+        }
+        d.chunks_exact(4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize).collect()
     }
 }
 macro_rules! typed {

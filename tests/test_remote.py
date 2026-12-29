@@ -20,6 +20,10 @@ def web(cohort, tmp_path_factory):
     for name, kw in {"default": {}, "exact": {"mode": "exact", "window": 7000}, "open": {"profile": "open", "mode": "lossless"},
                      "far": {"embed_reference": False, "mode": "exact"}}.items():
         seqzarr.convert(d / f"{name}.zarr", cohort["fasta"], cohort["bams"], **kw)
+    for name, kw in {"grown": {}, "grown_exact": {"mode": "exact"}, "grown_far": {"embed_reference": False, "mode": "exact"}}.items():
+        seqzarr.convert(d / f"{name}.zarr", cohort["fasta"], cohort["bams"][:4], **kw)
+        for more in (cohort["bams"][4:9], cohort["bams"][9:]):
+            seqzarr.append(d / f"{name}.zarr", more, fasta=cohort["fasta"] if name == "grown_far" else None)
     for b in cohort["bams"]:
         shutil.copy(b, d)
     server = Server(d)
@@ -41,14 +45,14 @@ def same(a, b):
         assert x.dtype == y.dtype and (x == y).all(), k
 
 
-@pytest.mark.parametrize("name", ["default", "exact", "open"])
+@pytest.mark.parametrize("name", ["default", "exact", "open", "grown", "grown_exact"])
 def test_same_as_local(web, name):
     far, near = seqzarr.open(f"{web.url}/{name}.zarr"), seqzarr.open(f"{web.folder}/{name}.zarr")
     same(far, near)
     for sel in ({"sample": "s03"}, {**HERE, "sample": ["s09", "s01"]}, {"contig": "*"}, {"contig": "chrUn"}):
         same(seqzarr.open(f"{web.url}/{name}.zarr").sel(sel), near.sel(sel))
     same(far.isel(read=[5, 900, 17]), near.isel(read=[5, 900, 17]))
-    for group in {"default": ("alleles", "coverage"), "exact": ("coverage",)}.get(name, ()):
+    for group in {"default": ("alleles", "coverage"), "grown": ("alleles", "coverage"), "exact": ("coverage",)}.get(name, ()):
         assert xr.open_dataset(f"{web.url}/{name}.zarr", engine="seqzarr", group=group).load().identical(
             seqzarr.open(f"{web.folder}/{name}.zarr", group).load().assign_attrs(source=f"{web.url}/{name}.zarr"))
 
@@ -95,7 +99,7 @@ def web_size(web, store):
     return sum(f.stat().st_size for f in pathlib.Path(web.folder, store).rglob("*") if f.is_file())
 
 
-@pytest.mark.parametrize("name", ["default", "exact", "open"])
+@pytest.mark.parametrize("name", ["default", "exact", "open", "grown", "grown_exact"])
 def test_download(web, tmp_path, name):
     far = seqzarr.open(f"{web.url}/{name}.zarr")
     part = far.sel(**HERE, sample=["s02", "s07", "s08"])
@@ -150,9 +154,9 @@ def test_download_continues(web, tmp_path):
     same(got, seqzarr.open(f"{web.folder}/exact.zarr"))
 
 
-@pytest.mark.parametrize("name", ["exact", "far"])
+@pytest.mark.parametrize("name", ["exact", "far", "grown_exact", "grown_far"])
 def test_bam_of_a_selection(web, cohort, tmp_path, name):
-    kw = {"fasta": cohort["fasta"]} if name == "far" else {}
+    kw = {"fasta": cohort["fasta"]} if name.endswith("far") else {}
     ds = seqzarr.open(f"{web.url}/{name}.zarr", **kw).sel(**HERE, sample=["s02", "s05"])
     ds.seqzarr.to_bam(tmp_path / "direct")
     saved = ds.seqzarr.download(tmp_path / "part.zarr", bam=True, progress=False)

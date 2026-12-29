@@ -24,9 +24,11 @@ from xarray.core.indexes import Index, IndexSelResult
 from . import _core
 
 LETTER_BYTES = np.frombuffer(b"ACGTN", "u1")
+AMBIGUOUS = b"=ACMGRSVTWYHKDBN"  # by the bases allowed: A = 1, C = 2, G = 4, T = 8
 LETTERS = np.array(list("ACGTN"), dtype=object)
 MISSING_INT = -(2**31)
 TAGS = {"AS": ": alignment score", "NM": ": number of differences from the genome", "MQ": ": mapping quality of the mate", "XS": ": score of the second-best place"}
+TYPES = {"reads/length": "u2", "corrections/count": "u2", "reads/cigar_id": "u4"}
 GROUPS = ("reads", "alleles", "coverage")
 
 
@@ -37,20 +39,21 @@ class Store:
         path = os.fspath(path)
         self.remote = "://" in path
         self.path, self.fasta, self.options = path if self.remote else os.path.abspath(path), None if fasta is None else os.fspath(fasta), options
-        meta = json.loads(self.core.meta())
+        meta, facts = (json.loads(x) for x in self.core.meta())
+        self.facts = facts  # about the first samples and all appended ones together
         self.arrays = {k: v for k, v in meta["consolidated_metadata"]["metadata"].items() if v["node_type"] == "array"}
         self.info = m = meta["attributes"]["seqzarr"]
         if m["layout"] != "short":
             raise ValueError(f"{self.name} is not a SeqZarr read store; open it with xr.open_zarr")
-        self.samples, self.window = m["samples"], m["window"]
+        self.samples, self.window = facts["samples"], m["window"]
         self.selection = m.get("selection")  # set when this is a saved part of a larger store
         self.contigs = [c["name"] for c in m["contigs"]]
         self.lengths = [c["length"] for c in m["contigs"]]
         self.recent = {}  # last allele counts
         # windows are numbered through the genome, contig by contig; one last window holds reads without a position
         self.first_window = np.cumsum([0] + [-(-n // self.window) for n in self.lengths])
-        self.n_reads = self.arrays["reads/mapq"]["shape"][0]
-        self.id = (m["integrity"]["content_id"], None if self.selection is None else self.path)
+        self.n_reads = facts["n_reads"]
+        self.id = (facts["content_id"], None if self.selection is None else self.path)
 
     @property
     def name(self):
@@ -76,9 +79,14 @@ class Store:
         text, span = self.core.cigars()
         return np.array(text, dtype=object), np.array(span, dtype=np.int32)
 
+    @cached_property
+    def sites(self):
+        """Genome offset and second base of every variable site."""
+        return self.core.sites()
+
     def raw(self, path, ranges):
-        m = self.arrays[path]
-        return self.core.column(ranges, path).view(m["data_type"]).reshape(-1, *m["shape"][1:])
+        x = self.core.column(ranges, path)
+        return x.reshape(-1, self.facts["cycles"]) if path == "reads/qual" else x.view(TYPES.get(path) or self.arrays[path]["data_type"])
 
 
 def _ranges(rows):
@@ -134,12 +142,16 @@ class Column(BackendArray):
         if k == "ref_pos":
             return s.core.ref_positions(ranges, self.shape[1])
         if k == "base_at":
-            return LETTERS[s.core.bases_at(s.raw("consensus/variable_position", ranges).astype(np.int64).tolist(), self.name)]
+            return LETTERS[s.core.site_bases(ranges, self.name)]
         if k == "reverse":
             return s.core.flags(ranges) & 16 != 0
         if k == "sequence":
             raw = LETTER_BYTES[np.minimum(s.core.seq(ranges, self.name), 4)]
-            n = s.raw("reads/length", ranges) if s.info["read_length"] is None else np.full(len(raw), s.info["read_length"])
+            if s.facts["ambiguous"]:
+                for i, k, allowed in s.core.ambiguous(ranges):
+                    if raw[i, k] == ord("N"):  # not replaced by error correction
+                        raw[i, k] = AMBIGUOUS[allowed]
+            n = s.raw("reads/length", ranges) if s.facts["read_length"] is None else np.full(len(raw), s.facts["read_length"])
             out = np.empty(len(raw), dtype=object)
             out[:] = [r[:m].tobytes().decode() for r, m in zip(raw, n)]
             return out
@@ -419,14 +431,14 @@ class GenomeIndex(Index):
 
 
 def _attrs(s):
-    c = s.info["base_correction"]
-    return {"source": s.name, "content_id": s.info["integrity"]["content_id"], "quality_policy": s.info["quality_policy"],
+    c = s.facts["base_correction"]
+    return {"source": s.name, "content_id": s.facts["content_id"], "quality_policy": " and ".join(s.facts["quality_policy"]),
             "base_correction": f"minimum probability {c['min_probability']}" if c else "none"}
 
 
 def _reads(s):
     n = s.n_reads
-    cycles = s.arrays["reads/qual"]["shape"][1]
+    cycles = s.facts["cycles"]
     v = {}
 
     def add(name, kind, dtype, dims=("read",), arg=None, **attrs):
@@ -440,10 +452,11 @@ def _reads(s):
     add("sequence", "sequence", object, arg=cycles, long_name="bases as text, in sequencing order")
     add("seq", "seq", "uint8", both, long_name="base, in sequencing order", **bases)
     add("qual", "stored", "uint8", both, "reads/qual", long_name="base quality, in sequencing order", missing_value=255)
-    if s.info["quality_policy"] != "exact":
+    policy = [p for p in s.facts["quality_policy"] if p != "exact"]
+    if policy:
         note = "reduced when stored, so read averages mean little: convert with mode='lossless' to analyse qualities"
-        if s.info["quality_policy"].startswith(("auto", "sites")):
-            usual = " or ".join(map(str, sorted(set(s.info.get("usual_quality") or [37]))))
+        if policy[0].startswith(("auto", "sites")):
+            usual = " or ".join(map(str, sorted(set(s.facts["usual_quality"] or [37]))))
             note = f"{usual} stands for any unremarkable quality; exact at variable sites and mismatches. " + note
         v["qual"].attrs["note"] = note
     add("ref_pos", "ref_pos", "int32", both, long_name="genome position of each base, 0-based; -1 for clipped and inserted bases", missing_value=-1)
@@ -453,16 +466,16 @@ def _reads(s):
     add("end", "end", "int32", long_name="position after the last aligned base, 0-based")
     add("cigar", "cigar", object, long_name="CIGAR: how the read lines up with the genome, such as 75M1D15M")
     add("mate_fwd", "mate_fwd", "uint32", long_name="rows forward to the mate, 0 when it is not further down in this window")
-    if s.info["read_length"] is None:
+    if s.facts["read_length"] is None:
         add("length", "stored", "uint16", arg="reads/length", long_name="read length")
     else:
-        add("length", "constant", "uint16", arg=s.info["read_length"], long_name="read length")
-    if s.info["base_correction"]:
+        add("length", "constant", "uint16", arg=s.facts["read_length"], long_name="read length")
+    if s.facts["base_correction"]:
         add("corrected", "corrected", bool, long_name="at least one base was changed by error correction")
         add("n_corrected", "stored", "uint16", arg="corrections/count", long_name="bases changed by error correction")
-        if s.info["base_correction"]["undo_log"]:
+        if s.facts["base_correction"]["undo_log"]:
             add("seq_original", "seq", "uint8", both, True, long_name="base as sequenced, corrections undone", **bases)
-    tags = {t[i:i + 2] for t in s.info["tag_sets"] for i in range(0, len(t), 3) if t[i + 2] in "cCsSiI"}
+    tags = {t[i:i + 2] for t in s.facts["tag_sets"] for i in range(0, len(t), 3) if t[i + 2] in "cCsSiI"}
     for t in sorted(tags):
         add(f"tag_{t}", "tag", "int32", arg=t, long_name=f"BAM tag {t}{TAGS.get(t, '')}", missing_value=MISSING_INT)
     index = ReadIndex(s, slice(0, n))
@@ -481,10 +494,10 @@ def _reads(s):
 def _alleles(s, min_quality, min_mapq):
     if s.selection is not None:
         raise ValueError("a saved selection holds reads only: open the group 'alleles' from the whole store")
-    if "consensus/variable_position" not in s.arrays:
+    if not s.facts["sites"]:
         raise ValueError("this store does not know which positions vary: convert it with the default mode, or qual='auto'")
-    n, ns = s.arrays["consensus/variable_position"]["shape"][0], len(s.samples)
-    at = s.raw("consensus/variable_position", [(0, n)]).astype(np.int64)
+    at, second = s.sites
+    n, ns = len(at), len(s.samples)
     start = np.cumsum([0] + s.lengths)
     contig = np.searchsorted(start, at, side="right") - 1
     pos = (at - start[contig]).astype(np.int32)
@@ -497,7 +510,7 @@ def _alleles(s, min_quality, min_mapq):
     for k, text in (("common", "the cohort's most common base"), ("reference", "base in the reference genome")):
         x = Column(s, "base_at", object, (n,), k == "common")
         v[k] = xr.Variable("variant", indexing.LazilyIndexedArray(x), {"long_name": text})
-    v["second"] = ("variant", LETTERS[s.raw("consensus/second_base", [(0, n)])], {"long_name": "the cohort's second base"})
+    v["second"] = ("variant", LETTERS[second], {"long_name": "the cohort's second base"})
     label = (names[contig] + ":" + (pos + 1).astype(str).astype(object)) if n else np.array([], dtype=object)
     # contig and pos carry no index of their own: xarray could then no longer align this with a genotype table by variant
     coords = {"variant": ("variant", pd.Index(label), {"long_name": "contig:position, 1-based as in VCF"}), "sample": ("sample", s.samples),
@@ -574,7 +587,7 @@ class SeqZarrBackend(BackendEntrypoint):
         o = {"/": xr.Dataset(attrs=_attrs(s)), "/reads": _reads(s)}
         if s.selection is None:
             o["/coverage"] = _coverage(s)
-            if "consensus/variable_position" in s.arrays:
+            if s.facts["sites"]:
                 o["/alleles"] = _alleles(s, min_quality, min_mapq)
         return {k: d.drop_vars(drop_variables, errors="ignore") if drop_variables else d for k, d in o.items()}
 
@@ -607,7 +620,7 @@ def region(ds, window, sample=None):
 
 def _reads_columns(s):
     """Columns that Rust knows how to fetch."""
-    tags = {f"tag_{t[i:i + 2]}" for t in s.info["tag_sets"] for i in range(0, len(t), 3)}
+    tags = {f"tag_{t[i:i + 2]}" for t in s.facts["tag_sets"] for i in range(0, len(t), 3)}
     return tags | {"sequence", "seq", "seq_original", "qual", "ref_pos", "reverse", "flag", "mapq", "end", "cigar", "mate_fwd", "length",
                    "corrected", "n_corrected"}
 
@@ -694,13 +707,15 @@ class Accessor:
     def info(self):
         """Facts about the whole store, from its metadata."""
         s = self._index.store
-        size = s.info["integrity"].get("sizes")
-        c = s.info["base_correction"]
+        size = s.facts["bytes"]
+        c = s.facts["base_correction"]
         out = {"source": s.name, "samples": len(s.samples), "reads": s.n_reads, "contigs": len(s.contigs), "genome_bases": sum(s.lengths),
-               "read_length": s.info["read_length"] or f"up to {s.arrays['reads/qual']['shape'][1]}",
-               "size_MB": round(sum(size.values()) / 1e6, 2) if size else None, "qualities": s.info["quality_policy"],
+               "read_length": s.facts["read_length"] or f"up to {s.facts['cycles']}",
+               "size_MB": round(size / 1e6, 2) if size else None, "qualities": " and ".join(s.facts["quality_policy"]),
                "error_correction": f"probability >= {c['min_probability']}" if c else "none", "read_names": s.info["read_names"],
-               "dropped_tags": ", ".join(s.info["dropped_tags"]) or "none", "content_id": s.info["integrity"]["content_id"][:16]}
+               "dropped_tags": ", ".join(s.info["dropped_tags"]) or "none", "content_id": s.facts["content_id"][:16]}
+        if s.facts["batches"] > 1:
+            out["batches"] = s.facts["batches"]
         if s.selection is not None:
             out["selected_from"], out["reads"] = s.selection["source"], s.selection["reads"]
         return pd.Series(out, name="store")

@@ -1,6 +1,7 @@
 //! SeqZarr: sequencing reads of many samples as one Zarr v3 store.
 //!
 //! `convert` writes a store, `store::Cohort` reads it, `bam` holds a small BAM reader and writer.
+pub mod append;
 pub mod bam;
 pub mod cli;
 pub mod codec;
@@ -9,6 +10,7 @@ pub mod counts;
 pub mod detect;
 pub mod genome;
 pub mod ingest;
+pub mod joined;
 pub mod map;
 #[cfg(feature = "python")]
 mod py;

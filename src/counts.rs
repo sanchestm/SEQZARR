@@ -1,5 +1,5 @@
 //! Small derived products: allele counts per site and rat, and sequence search.
-use crate::{bam::*, store::*, zarr::*};
+use crate::{bam::*, joined::Joined, store::*, zarr::*};
 use rayon::prelude::*;
 use serde_json::json;
 use std::{collections::VecDeque, path::Path};
@@ -8,7 +8,15 @@ use std::{collections::VecDeque, path::Path};
 pub(crate) type Seen = (u32, u32, u8, u8, u64);
 impl Cohort {
     /// Good bases at the given genome offsets, from the reads that start in window w. A fragment counts once per site.
-    pub(crate) fn at_sites(&self, w: usize, s0: usize, s1: usize, sites: &[u32], min_q: u8, min_mapq: u8) -> Vec<Seen> {
+    pub(crate) fn at_sites(
+        &self,
+        w: usize,
+        s0: usize,
+        s1: usize,
+        sites: &[usize],
+        min_q: u8,
+        min_mapq: u8,
+    ) -> Vec<Seen> {
         let mut o: Vec<Seen> = vec![];
         let (a, b) = (self.cell(w, s0).0, self.cell(w, s1 - 1).1);
         let tid = self.contig(a);
@@ -45,9 +53,9 @@ impl Cohort {
                 let n = (x >> 4) as usize;
                 match x & 15 {
                     0 | 7 | 8 => {
-                        let mut k = sites.partition_point(|&p| (p as usize) < g);
-                        while k < sites.len() && (sites[k] as usize) < g + n {
-                            let i = q + sites[k] as usize - g;
+                        let mut k = sites.partition_point(|&p| p < g);
+                        while k < sites.len() && sites[k] < g + n {
+                            let i = q + sites[k] - g;
                             // qualities are stored in sequencing order
                             let v = if flag[r] & 16 != 0 { q8[seq.len() - 1 - i] } else { q8[i] };
                             if seq[i] < 4 && v >= min_q {
@@ -82,13 +90,15 @@ impl Cohort {
     }
 }
 /// Write a stand-alone store that any Zarr reader opens: [site, sample] counts of the cohort's two main bases.
-pub fn counts(c: &Cohort, out: &Path, min_q: u8, min_mapq: u8, detail: bool) -> (usize, usize) {
+pub fn counts(c: &Joined, out: &Path, min_q: u8, min_mapq: u8, detail: bool) -> (usize, usize) {
+    let known = c.sites();
     assert!(
-        c.z.has("consensus/variable_position"),
+        c.parts.iter().any(|c| c.z.has("consensus/variable_position")),
         "this store has no variable positions: convert with --qual=auto, --correct or --consensus"
     );
-    let sites = c.z.u32s("consensus/variable_position", 0, c.z.rows("consensus/variable_position"));
-    let ns = c.ns;
+    let (sites, common) = (&known.at, c.site_bases(0, known.at.len(), true));
+    let ns = c.samples.len();
+    let first = &c.parts[0]; // all parts have the same windows
     let mut st = Store::create(out, Profile::Open);
     let none = json!({});
     let new = |p: &str, dt: &str, cols: Option<usize>, ch: usize, dims: &[&str], a: serde_json::Value| {
@@ -131,10 +141,21 @@ pub fn counts(c: &Cohort, out: &Path, min_q: u8, min_mapq: u8, detail: bool) -> 
     let (mut act, mut lo): (VecDeque<Vec<(u32, u8, u8, u64)>>, usize) = (VecDeque::new(), 0);
     let mut nobs = 0;
     let step = rayon::current_num_threads() * 2;
-    let nw = c.nw - 1;
+    let nw = first.nw - 1;
     for w in (0..nw).step_by(step) {
         let e = (w + step).min(nw);
-        let r: Vec<Vec<Seen>> = (w..e).into_par_iter().map(|w| c.at_sites(w, 0, ns, &sites, min_q, min_mapq)).collect();
+        let r: Vec<Vec<Seen>> = (w..e)
+            .into_par_iter()
+            .flat_map(|w| (0..c.parts.len()).into_par_iter().map(move |i| (w, i)))
+            .map(|(w, i)| {
+                let mut v = c.parts[i].at_sites(w, 0, c.parts[i].ns, sites, min_q, min_mapq);
+                for x in &mut v {
+                    x.1 += c.first[i] as u32;
+                    x.4 += c.row[i] as u64
+                }
+                v
+            })
+            .collect();
         for x in r.into_iter().flatten() {
             let i = x.0 as usize - lo;
             while act.len() <= i {
@@ -146,16 +167,16 @@ pub fn counts(c: &Cohort, out: &Path, min_q: u8, min_mapq: u8, detail: bool) -> 
         let end = if e == nw {
             sites.len()
         } else {
-            let t = c.win0.partition_point(|&x| x <= e) - 1;
-            let g = c.rf.start[t] + (e - c.win0[t]) * c.window;
-            sites.partition_point(|&p| (p as usize) < g)
+            let t = first.win0.partition_point(|&x| x <= e) - 1;
+            let g = first.rf.start[t] + (e - first.win0[t]) * first.window;
+            sites.partition_point(|&p| p < g)
         };
         let (mut m, mut n, mut sb) = (vec![], vec![], vec![]);
         let mut o: [Vec<u8>; 5] = Default::default();
         while lo < end {
             let mut v = act.pop_front().unwrap_or_default();
             v.sort_unstable();
-            let com = c.rf.common(sites[lo] as usize);
+            let com = common[lo];
             let mut k = [0u32; 4];
             for x in &v {
                 k[x.1 as usize] += 1
@@ -198,7 +219,8 @@ pub fn counts(c: &Cohort, out: &Path, min_q: u8, min_mapq: u8, detail: bool) -> 
             x.close(&mut st);
         }
     }
-    let t = |p: u32| c.rf.start.partition_point(|&x| x <= p as usize) - 1;
+    let start = &first.rf.start;
+    let t = |p: usize| start.partition_point(|&x| x <= p) - 1;
     st.array(
         "contig",
         "uint16",
@@ -213,7 +235,7 @@ pub fn counts(c: &Cohort, out: &Path, min_q: u8, min_mapq: u8, detail: bool) -> 
     st.array(
         "position",
         "int32",
-        &sites.iter().flat_map(|&p| ((p as usize - c.rf.start[t(p)]) as i32).to_le_bytes()).collect::<Vec<u8>>(),
+        &sites.iter().flat_map(|&p| ((p - start[t(p)]) as i32).to_le_bytes()).collect::<Vec<u8>>(),
         None,
         65536,
         Kind::Plain,
@@ -224,7 +246,7 @@ pub fn counts(c: &Cohort, out: &Path, min_q: u8, min_mapq: u8, detail: bool) -> 
     st.array(
         "reference",
         "uint8",
-        &sites.iter().map(|&p| c.rf.published(p as usize)).collect::<Vec<u8>>(),
+        &c.site_bases(0, sites.len(), false),
         None,
         65536,
         Kind::Plain,
@@ -232,27 +254,19 @@ pub fn counts(c: &Cohort, out: &Path, min_q: u8, min_mapq: u8, detail: bool) -> 
         &["site"],
         base.clone(),
     );
-    st.array(
-        "common",
-        "uint8",
-        &sites.iter().map(|&p| c.rf.common(p as usize)).collect::<Vec<u8>>(),
-        None,
-        65536,
-        Kind::Plain,
-        json!(0),
-        &["site"],
-        base,
-    );
-    st.finish(json!({"seqzarr":{"version":"0.1","layout":"counts","headers":[],"samples":c.samples,"contigs":c.rf.names,"min_quality":min_q,"min_mapping_quality":min_mapq,"source":c.content_id()}}));
+    st.array("common", "uint8", &common, None, 65536, Kind::Plain, json!(0), &["site"], base);
+    st.finish(json!({"seqzarr":{"version":"0.1","layout":"counts","headers":[],"samples":c.samples,"contigs":first.rf.names,"min_quality":min_q,"min_mapping_quality":min_mapq,"source":c.content_id()}}));
     (sites.len(), nobs)
 }
 
 /// Find a DNA sequence: scan the 2-bit genome for its places, then ask only the reads there. Returns (genome offset, reverse, mismatches, per-sample reads that cover it, per-sample reads that agree fully).
-pub fn find(c: &Cohort, q: &[u8], max_mm: u32) -> Vec<(usize, bool, u32, Vec<u32>, Vec<u32>)> {
+pub fn find(c: &Joined, q: &[u8], max_mm: u32) -> Vec<(usize, bool, u32, Vec<u32>, Vec<u32>)> {
     let l = q.len();
     assert!(l >= 20, "give at least 20 bases");
     let rc: Vec<u8> = q.iter().rev().map(|&b| 3 - b).collect();
-    let g = &c.rf.all_common()[..];
+    let ns = c.samples.len();
+    let rf = &c.parts[c.parts.len() - 1].rf; // knows the common bases of every batch
+    let g = &rf.reference().code[..];
     let k = 16usize;
     let mask = u32::MAX;
     let key = |s: &[u8]| s[..k].iter().fold(0u32, |a, &b| a << 2 | (b & 3) as u32);
@@ -297,16 +311,17 @@ pub fn find(c: &Cohort, q: &[u8], max_mm: u32) -> Vec<(usize, bool, u32, Vec<u32
             if mm > max_mm {
                 return None;
             }
-            let t = c.rf.start.partition_point(|&x| x <= p) - 1;
-            if p + l > c.rf.start[t + 1] {
+            let t = rf.start.partition_point(|&x| x <= p) - 1;
+            if p + l > rf.start[t + 1] {
                 return None;
             }
-            let (mut cov, mut full) = (vec![0; c.ns], vec![0; c.ns]);
-            let x = p - c.rf.start[t];
-            let lw = c.win0[t];
-            for w in lw + x.saturating_sub(1000) / c.window..=lw + (x + l - 1) / c.window {
-                for (n, rs) in c.window_records(w, 0, c.ns).iter().enumerate() {
-                    for r in rs {
+            let (mut cov, mut full) = (vec![0; ns], vec![0; ns]);
+            let x = p - rf.start[t];
+            let (lw, window) = (c.parts[0].win0[t], c.parts[0].window);
+            for w in lw + x.saturating_sub(1000) / window..=lw + (x + l - 1) / window {
+                let all = c.parts.iter().flat_map(|c| c.window_records(w, 0, c.ns));
+                for (n, rs) in all.enumerate() {
+                    for r in &rs {
                         let v = view(r);
                         if v.flag & 0xF04 != 0 {
                             continue;

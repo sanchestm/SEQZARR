@@ -7,19 +7,41 @@ const S: usize = 11;
 const W: usize = K - S + 1;
 const CAP: usize = 200;
 const TB: u32 = 23;
-/// Longest genome whose positions fit in an index entry, 4.29 Gb. Positions in the store are 32-bit as well.
-const MAX: usize = 1 << 32;
+/// Bits for a genome position in an index entry. 32 cover 4.29 Gb; longer genomes take more, up to 274 Gb.
+const POS: u32 = 32;
+const MOST: u32 = 38;
 /// Bases per parallel piece of the index build.
 const PIECE: usize = 1 << 18;
-/// An index entry: 31 hash bits below the TB that pick the bucket, 32 position bits, 1 strand bit. The hash bits are on
-/// top, so a sorted bucket is searched by them.
-#[inline(always)]
-fn entry(h: u64, p: usize, fw: bool) -> u64 {
-    tag(h) << 33 | (p as u64) << 1 | fw as u64
+/// An index entry holds, from the top: the hash bits below the TB that pick the bucket, the position, and 1 strand bit. A
+/// sorted bucket is searched by the hash bits: 31 of them, or fewer when positions need more than 32 bits.
+#[derive(Clone, Copy)]
+struct Entry {
+    bits: u32,
 }
-#[inline(always)]
-fn tag(h: u64) -> u64 {
-    h << TB >> 33
+impl Entry {
+    /// For genomes of this many bases.
+    fn new(len: usize) -> Self {
+        let bits = (usize::BITS - len.leading_zeros()).max(POS);
+        assert!(bits <= MOST, "FASTQ import covers genomes up to 274 Gb, this one has {len} bases");
+        Entry { bits }
+    }
+    #[inline(always)]
+    fn make(self, h: u64, p: usize, fw: bool) -> u64 {
+        self.tag(h) << (self.bits + 1) | (p as u64) << 1 | fw as u64
+    }
+    /// The hash bits as they are found on top of an entry.
+    #[inline(always)]
+    fn tag(self, h: u64) -> u64 {
+        h << TB >> (self.bits + 1)
+    }
+    #[inline(always)]
+    fn top(self, e: u64) -> u64 {
+        e >> (self.bits + 1)
+    }
+    #[inline(always)]
+    fn pos(self, e: u64) -> usize {
+        (e >> 1 & ((1 << self.bits) - 1)) as usize
+    }
 }
 #[inline(always)]
 fn bucket(h: u64) -> usize {
@@ -28,7 +50,7 @@ fn bucket(h: u64) -> usize {
 /// The syncmers of a whole genome in order, as (bucket, entry). None spans two contigs; `starts` holds where each contig
 /// starts, and the end of the genome. Pieces of a contig overlap by K - 1 bases, so each k-mer is seen once, and only a few
 /// pieces are in memory at a time.
-fn genome_syncmers(s: &[u8], starts: &[usize], mut f: impl FnMut(usize, u64)) {
+fn genome_syncmers(s: &[u8], starts: &[usize], en: Entry, mut f: impl FnMut(usize, u64)) {
     let pieces: Vec<(usize, usize)> = starts
         .windows(2)
         .flat_map(|c| (c[0]..c[1]).step_by(PIECE).map(|a| (a, (a + PIECE + K - 1).min(c[1]))))
@@ -45,7 +67,7 @@ fn genome_syncmers(s: &[u8], starts: &[usize], mut f: impl FnMut(usize, u64)) {
             .par_iter()
             .map(|&(a, b)| {
                 let mut v = Vec::with_capacity((b - a) / 4);
-                syncmers(&s[a..b], |p, h, fw| v.push((bucket(h) as u32, entry(h, a + p, fw))));
+                syncmers(&s[a..b], |p, h, fw| v.push((bucket(h) as u32, en.make(h, a + p, fw))));
                 v
             })
             .collect();
@@ -129,7 +151,8 @@ fn diff(a: u64, b: u64) -> u64 {
     (x | x >> 1) & 0x5555_5555_5555_5555
 }
 pub struct Index {
-    off: Vec<u32>,
+    en: Entry,
+    off: Vec<u64>,
     ent: Vec<u64>,
     pub g: Vec<u64>,
     len: usize,
@@ -153,16 +176,18 @@ struct Q {
 }
 impl Index {
     pub fn new(rf: &Reference) -> Self {
-        assert!(rf.seq.len() <= MAX, "FASTQ import covers genomes up to 4.29 Gb, this one has {} bases", rf.seq.len());
+        Self::with(rf, Entry::new(rf.seq.len()))
+    }
+    fn with(rf: &Reference, en: Entry) -> Self {
         // Count, then write each entry straight into its bucket: the genome is read twice, but there is no second copy.
-        let mut off = vec![0u32; (1 << TB) + 1];
-        genome_syncmers(&rf.seq, &rf.start, |b, _| off[b + 1] += 1);
+        let mut off = vec![0u64; (1 << TB) + 1];
+        genome_syncmers(&rf.seq, &rf.start, en, |b, _| off[b + 1] += 1);
         for i in 0..1 << TB {
             off[i + 1] += off[i]
         }
         let mut ent = vec![0u64; off[1 << TB] as usize];
         // off[b] moves from the start of bucket b to its end, which is the start of the next one
-        genome_syncmers(&rf.seq, &rf.start, |b, e| {
+        genome_syncmers(&rf.seq, &rf.start, en, |b, e| {
             ent[off[b] as usize] = e;
             off[b] += 1
         });
@@ -180,18 +205,18 @@ impl Index {
                 part[(w[0] - o[0]) as usize..(w[1] - o[0]) as usize].sort_unstable()
             }
         });
-        Index { off, ent, g: pack(&rf.seq), len: rf.seq.len(), starts: rf.start.clone() }
+        Index { en, off, ent, g: pack(&rf.seq), len: rf.seq.len(), starts: rf.start.clone() }
     }
     pub fn bytes(&self) -> usize {
-        self.off.len() * 4 + self.ent.len() * 8 + self.g.len() * 8
+        self.off.len() * 8 + self.ent.len() * 8 + self.g.len() * 8
     }
     #[inline(always)]
     fn get(&self, h: u64) -> &[u64] {
         let b = bucket(h);
         let e = &self.ent[self.off[b] as usize..self.off[b + 1] as usize];
-        let k = tag(h);
-        let a = e.partition_point(|x| x >> 33 < k);
-        let n = e[a..].iter().take_while(|&x| x >> 33 == k).count();
+        let k = self.en.tag(h);
+        let a = e.partition_point(|&x| self.en.top(x) < k);
+        let n = e[a..].iter().take(CAP + 1).take_while(|&&x| self.en.top(x) == k).count(); // more are not looked at
         &e[a..a + n]
     }
     fn ham(&self, q: &[u64], l: usize, p: usize, max: u32) -> u32 {
@@ -250,7 +275,7 @@ impl Index {
                 used += !e.is_empty() as u32;
                 for &x in e {
                     let same = (x & 1 == 1) == fw;
-                    let g = (x >> 1) as u32 as i64;
+                    let g = self.en.pos(x) as i64;
                     let d = if same { g - p as i64 } else { g - (l - K - p) as i64 };
                     if d >= 0 && d as usize + l <= self.len {
                         tmp.push(((d as u64) << 1 | !same as u64, 1))
@@ -417,6 +442,7 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const EN: Entry = Entry { bits: POS };
     /// Random bases 0..3.
     fn bases(n: usize, mut x: u64) -> Vec<u8> {
         let mut next = || {
@@ -445,14 +471,18 @@ mod tests {
     #[test]
     fn entries_hold_every_position() {
         for h in [0, 1, 0x0123_4567_89AB_CDEF, u64::MAX] {
-            for p in [0, 1, (1 << 31) - 1, 1 << 31, 2_650_000_000, MAX - 1] {
-                for fw in [false, true] {
-                    let e = entry(h, p, fw);
-                    assert_eq!((e >> 33, (e >> 1) as u32 as usize, e & 1 == 1), (tag(h), p, fw));
+            for len in [1000, 2_650_000_000, (1 << 32) - 1, 1 << 32, 17_000_000_000, (1 << MOST) - 1] {
+                let en = Entry::new(len);
+                assert_eq!(en.bits == POS, len < 1 << 32);
+                for p in [0, 1, len / 2, len - 1] {
+                    for fw in [false, true] {
+                        let e = en.make(h, p, fw);
+                        assert_eq!((en.top(e), en.pos(e), e & 1 == 1), (en.tag(h), p, fw));
+                    }
                 }
+                // bucket and tag together are the top bits of the hash: 54 for genomes up to 4.29 Gb
+                assert_eq!((bucket(h) as u64) << (63 - en.bits) | en.tag(h), h >> (en.bits - 22));
             }
-            // bucket and tag together are the top 54 bits of the hash
-            assert_eq!((bucket(h) as u64) << 31 | tag(h), h >> 10);
         }
     }
     #[test]
@@ -462,8 +492,8 @@ mod tests {
         s[2 * PIECE + 7] = 4;
         for len in [0, 1, K - 1, K, PIECE, PIECE + 1, PIECE + K, s.len()] {
             let (mut whole, mut pieces) = (vec![], vec![]);
-            syncmers(&s[..len], |p, h, fw| whole.push((bucket(h), entry(h, p, fw))));
-            genome_syncmers(&s[..len], &[0, len], |b, e| pieces.push((b, e)));
+            syncmers(&s[..len], |p, h, fw| whole.push((bucket(h), EN.make(h, p, fw))));
+            genome_syncmers(&s[..len], &[0, len], EN, |b, e| pieces.push((b, e)));
             assert_eq!(whole, pieces, "{len} bases");
         }
     }
@@ -473,9 +503,9 @@ mod tests {
         let starts = [0, 5, 5, 40, 1000, PIECE + 1000, 2 * PIECE + 7, s.len()];
         let (mut whole, mut pieces) = (vec![], vec![]);
         for c in starts.windows(2) {
-            syncmers(&s[c[0]..c[1]], |p, h, fw| whole.push((bucket(h), entry(h, c[0] + p, fw))))
+            syncmers(&s[c[0]..c[1]], |p, h, fw| whole.push((bucket(h), EN.make(h, c[0] + p, fw))))
         }
-        genome_syncmers(&s, &starts, |b, e| pieces.push((b, e)));
+        genome_syncmers(&s, &starts, EN, |b, e| pieces.push((b, e)));
         assert_eq!(whole, pieces);
     }
     #[test]
@@ -487,7 +517,7 @@ mod tests {
         syncmers(&s, |p, h, fw| {
             n += 1;
             let e = ix.get(h);
-            assert!(e.contains(&entry(h, p, fw)) && e.is_sorted() && e.iter().all(|x| x >> 33 == tag(h)))
+            assert!(e.contains(&EN.make(h, p, fw)) && e.is_sorted() && e.iter().all(|&x| EN.top(x) == EN.tag(h)))
         });
         assert_eq!(n, ix.ent.len());
     }

@@ -1,4 +1,5 @@
 //! Cohort store: many coordinate-sorted BAMs -> one Zarr v3 store, and back.
+use crate::query::Rows;
 use crate::{bam::*, genome::*, texts::*, zarr::*};
 use rayon::prelude::*;
 use serde_json::Value;
@@ -10,6 +11,12 @@ pub const EC: usize = 16384;
 pub const WC: usize = 4 * RC;
 pub(crate) const CODE: [u8; 16] = [4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4]; // BAM nibble -> ACGTN = 0..4
 pub(crate) const NIB: [u8; 5] = [1, 2, 4, 8, 15];
+/// Letters of the BAM nibbles. Each nibble has one bit for A, C, G and T, so R (A or G) is 5 and N is 15.
+pub(crate) const LETTERS: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
+/// The nibble on the other strand.
+pub(crate) fn complement(x: u8) -> u8 {
+    (x.reverse_bits()) >> 4
+}
 pub(crate) const CH: &[u8; 5] = b"ACGTN";
 // bits of reads/derived: field is absent from the store because it can be recomputed exactly
 pub(crate) const D_MD: u8 = 1;
@@ -471,7 +478,8 @@ impl Place {
         Place { pos, flag, mate, ..Default::default() }
     }
     /// None when reads at one position are too far out of the usual order for `shift`; use `listed` for such a cell.
-    pub fn encode(pos: &[i32], flag: &[u16], mate: &[u32]) -> Option<Place> {
+    /// Without `pairs` every read is listed by itself.
+    pub fn encode(pos: &[i32], flag: &[u16], mate: &[u32], pairs: bool) -> Option<Place> {
         let n = pos.len();
         let mut o = Place::default();
         let mut id = vec![0u64; n];
@@ -481,7 +489,8 @@ impl Place {
                 continue;
             }
             let j = k + mate[k] as usize;
-            if mate[k] > 0
+            if pairs
+                && mate[k] > 0
                 && j < n
                 && ordinary(flag[k], flag[j])
                 && (0..=65535).contains(&(pos[j] as i64 - pos[k] as i64))
@@ -633,7 +642,7 @@ pub struct Cohort {
     dist: i64,
     /// Read bases as sequenced, with corrections undone.
     pub original: bool,
-    rl: Option<u16>,
+    pub(crate) rl: Option<u16>,
     pub z: std::sync::Arc<Reader>,
     pub rf: std::sync::Arc<Genome>,
     pub ns: usize,
@@ -643,6 +652,8 @@ pub struct Cohort {
     cig: Vec<Vec<u32>>,
     pub(crate) sets: Vec<Vec<u8>>,
     sources: std::sync::Arc<std::sync::OnceLock<SourceTable>>,
+    /// Rows of the reads with ambiguous bases, one entry per base.
+    ambiguous: std::sync::Arc<std::sync::OnceLock<Vec<u64>>>,
     pre: Vec<String>,
     pub win0: Vec<usize>,
     pub samples: Vec<String>,
@@ -671,6 +682,13 @@ impl Cohort {
         Self::from_reader(Reader::open(p), fa)
     }
     pub fn from_reader(z: Reader, fa: Option<&Path>) -> Self {
+        Self::build(z, fa, None)
+    }
+    /// Samples that were appended to a store: `first` and `last` are the first samples and those before these.
+    pub fn after(z: Reader, first: &Cohort, last: &Cohort) -> Self {
+        Self::build(z, None, Some((first, last)))
+    }
+    fn build(z: Reader, fa: Option<&Path>, before: Option<(&Cohort, &Cohort)>) -> Self {
         let a = z.meta["attributes"]["seqzarr"].clone();
         let ct = a["contigs"].as_array().unwrap();
         let names: Vec<String> = ct.iter().map(|c| c["name"].as_str().unwrap().into()).collect();
@@ -693,9 +711,13 @@ impl Cohort {
             Spots::none(glen)
         };
         // an embedded genome is read when needed, and its chunks carry checksums; a separate one is checked here
-        let rf = if a["reference"] == "embedded" && fa.is_none() {
+        let rf = if let Some((first, last)) = before {
+            assert!(first.rf.names == names && first.rf.start == start, "appended samples have another genome");
+            Genome::after(&first.rf, &last.rf, patches, sites)
+        } else if a["reference"] == "embedded" && fa.is_none() {
             Genome::new(names, start.clone(), patches, sites, z.clone())
         } else {
+            assert!(a["reference"] != "store", "these samples are part of a larger store: open that store");
             let r = Reference::fasta(fa.expect("store has an external reference: pass the FASTA"));
             let len = |c: &Value| c["length"].as_u64().unwrap() as usize;
             let r = r.reorder(&names.iter().cloned().zip(ct.iter().map(len)).collect::<Vec<_>>());
@@ -744,6 +766,7 @@ impl Cohort {
                 .then(|| z.u32s("selection/windows", 0, z.rows("selection/windows")).into_iter().collect()),
             sets: strs(&a["tag_sets"]).into_iter().map(|s| s.into_bytes()).collect(),
             sources: Default::default(),
+            ambiguous: Default::default(),
             pre: strs(&a["name_prefixes"]),
             samples: strs(&a["samples"]),
             win0,
@@ -757,7 +780,7 @@ impl Cohort {
     pub fn cell(&self, w: usize, s: usize) -> (usize, usize) {
         (self.ptr.at(w * self.ns + s), self.ptr.at(w * self.ns + s + 1))
     }
-    fn lens(&self, a: usize, b: usize) -> Vec<u16> {
+    pub(crate) fn lens(&self, a: usize, b: usize) -> Vec<u16> {
         match self.rl {
             Some(l) => vec![l; b - a],
             None => self.z.u16s("reads/length", a, b),
@@ -1076,6 +1099,72 @@ impl Cohort {
             f(i, &sq)
         }
     }
+    /// What good reads a..b of window w show, see `Joined::census`.
+    pub(crate) fn census(&self, w: usize, a: usize, b: usize, add: &(dyn Fn(usize, u8, u32) + Sync)) {
+        let (pos, flag, _) = self.place(a, b);
+        let (mapq, qual) = (self.z.read("reads/mapq", a, b), self.z.read("reads/qual", a, b));
+        let l = self.cycles();
+        let sp = self.span(a, b, pos);
+        let t = self.win0.partition_point(|&x| x <= w) - 1;
+        let (g0, end) = (self.rf.start[t], self.rf.start[t + 1]);
+        let from = g0 + (w - self.win0[t]) * self.window;
+        // reads that start and end at each position
+        let mut edge: Vec<i32> = vec![];
+        let mut other: Vec<(usize, u8)> = vec![];
+        let mut k = 0;
+        for i in 0..sp.pos.len() {
+            let subs = k..k + sp.nsub[i] as usize;
+            k = subs.end;
+            if flag[i] & 0xF04 != 0 || mapq[i] < 20 {
+                continue;
+            }
+            let (mut g, mut q, mut s) = (g0 + sp.pos[i] as usize, 0, subs.start);
+            for &x in &self.cig[sp.cid[i] as usize] {
+                let n = (x >> 4) as usize;
+                match x & 15 {
+                    0 | 7 | 8 => {
+                        let n1 = n.min(end.saturating_sub(g));
+                        if edge.len() < g + n1 + 1 - from {
+                            edge.resize(g + n1 + 1 - from, 0)
+                        }
+                        edge[g - from] += 1;
+                        edge[g + n1 - from] -= 1;
+                        while s < subs.end && (sp.off[s] as usize) < q + n {
+                            let at = sp.off[s] as usize;
+                            if at >= q && at - q < n1 {
+                                // qualities are in sequencing order
+                                let i = i * l + if flag[i] & 16 != 0 { sp.len[i] as usize - 1 - at } else { at };
+                                other.push((g + at - q, if qual[i] >= 20 { sp.base[s] } else { 4 }))
+                            }
+                            s += 1
+                        }
+                        g += n;
+                        q += n
+                    }
+                    1 | 4 => q += n,
+                    2 | 3 => g += n,
+                    _ => {}
+                }
+            }
+        }
+        let mut common = vec![];
+        self.rf.copy_common(from, (from + edge.len()).min(end), &mut common);
+        let mut n = 0;
+        for (i, &c) in common.iter().enumerate() {
+            n += edge[i];
+            if n > 0 && c < 4 {
+                add(from + i, c, n as u32)
+            }
+        }
+        for (g, x) in other {
+            if common[g - from] < 4 {
+                add(g, common[g - from], u32::MAX)
+            }
+            if x < 4 {
+                add(g, x, 1)
+            }
+        }
+    }
     /// Genome position (0-based, within the contig) of every base in sequencing order; -1 for clipped and inserted bases.
     pub fn ref_positions(&self, a: usize, b: usize, l: usize) -> Vec<i32> {
         let mut o = vec![-1i32; (b - a) * l];
@@ -1222,6 +1311,21 @@ impl Cohort {
             _ => {}
         }
         o
+    }
+    /// Bases of reads a..b that stand for several possible ones, other than N, in order: read, offset in reference
+    /// orientation, and one bit for each of A, C, G and T. In the bases themselves they are 4, like N.
+    pub fn ambiguous(&self, a: usize, b: usize) -> Vec<(usize, u16, u8)> {
+        let z = &self.z;
+        if !z.has("ambiguous/read") || a >= b {
+            return vec![];
+        }
+        let rows = self.ambiguous.get_or_init(|| {
+            let r = z.read_alone("ambiguous/read", 0, z.rows("ambiguous/read"));
+            r.chunks_exact(8).map(|x| u64::from_le_bytes(x.try_into().unwrap())).collect()
+        });
+        let (i, j) = (rows.partition_point(|&r| r < a as u64), rows.partition_point(|&r| r < b as u64));
+        let (at, code) = (z.u16s("ambiguous/offset", i, j), z.read("ambiguous/code", i, j));
+        rows[i..j].iter().zip(at).zip(code).map(|((&r, k), c)| (r as usize, k, c)).collect()
     }
     /// Exact BAM records of one (window, sample) cell.
     pub fn records(&self, w: usize, s: usize) -> Vec<Vec<u8>> {
@@ -1403,6 +1507,7 @@ impl Cohort {
         let cg_of = |i: usize| -> &Vec<u32> { ops.get(&i).unwrap_or(&self.cig[sp.cid[i] as usize]) };
         let mut mi = 0;
         let mut fi = 0;
+        let mut unsure = self.ambiguous(a, b).into_iter().peekable();
         let mut out = Vec::with_capacity(n);
         self.bases(&sp, a, |i, sq| {
             let d = der[k + i];
@@ -1479,7 +1584,13 @@ impl Cohort {
                 tg.extend(b"ecS");
                 tg.extend(nfix[i].to_le_bytes())
             } // marks the read as corrected, with the number of bases
-            let nib: Vec<u8> = sq.iter().map(|&b| NIB[b as usize]).collect();
+            let mut nib: Vec<u8> = sq.iter().map(|&b| NIB[b as usize]).collect();
+            while let Some((_, k, c)) = unsure.next_if(|x| x.0 == a + i) {
+                // unless error correction has replaced it
+                if sq[k as usize] == 4 {
+                    nib[k as usize] = c
+                }
+            }
             out.push(build(tid, sp.pos[i], mapq[i], fl[i], mt, mpos, tl, &names[i], cg, &nib, &q, &tg))
         });
         out
@@ -1502,14 +1613,43 @@ impl Cohort {
     /// Visit every record of samples s0..s1 in file order, a few windows at a time. `f(sample, records)`.
     pub fn each(&self, s0: usize, s1: usize, mut f: impl FnMut(usize, Vec<Vec<u8>>)) {
         let step = rayon::current_num_threads() * 2;
-        for w in (0..self.nw).step_by(step) {
-            let r: Vec<_> =
-                (w..(w + step).min(self.nw)).into_par_iter().map(|w| self.window_records(w, s0, s1)).collect();
+        let last = self.nw - 1;
+        for w in (0..last).step_by(step) {
+            let r: Vec<_> = (w..(w + step).min(last)).into_par_iter().map(|w| self.window_records(w, s0, s1)).collect();
             for x in r {
                 for (i, v) in x.into_iter().enumerate() {
                     f(s0 + i, v)
                 }
             }
+        }
+        // there can be many reads without a position, so they are not all in memory at once
+        const PIECE: usize = 1 << 18;
+        let mut jobs: Vec<(usize, Rows)> = vec![];
+        for s in s0..s1 {
+            let (mut a, b) = self.cell(last, s);
+            if b - a > PIECE {
+                let from = a;
+                let mut open = 0;
+                for (i, m) in self.place(a, b).2.into_iter().enumerate() {
+                    if from + i >= a + PIECE && from + i > open {
+                        jobs.push((s, (a, from + i)));
+                        a = from + i
+                    }
+                    open = open.max(from + i + m as usize)
+                }
+            }
+            jobs.push((s, (a, b)))
+        }
+        let mut n = 0;
+        let batches = jobs.chunk_by(|x, _| {
+            n += x.1 .1 - x.1 .0;
+            let go = n < 4 * PIECE;
+            n *= go as usize;
+            go
+        });
+        for j in batches.collect::<Vec<_>>() {
+            let r: Vec<_> = j.par_iter().map(|&(_, (a, b))| self.rows(last, a, b)).collect();
+            j.iter().zip(r).for_each(|(j, r)| f(j.0, r))
         }
     }
     pub fn export(&self, s: usize) -> Bam {

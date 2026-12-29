@@ -1,8 +1,10 @@
 //! BAMs in, one store out, window by window. Memory holds a few windows of the cohort plus the shard being written.
 use crate::{
+    append,
     bam::{self, *},
     codec::*,
-    ingest::Runs,
+    ingest::{key, Runs, Temp},
+    joined::Joined,
     rans::{pack_fast, Fast},
     store::*,
     texts::*,
@@ -39,15 +41,51 @@ pub struct Opts {
     /// Leave out reads marked as duplicates.
     pub drop_duplicates: bool,
 }
+/// Where new samples go: into a new store, or next to those of an existing one.
+#[derive(Clone, Copy)]
+pub enum Target<'a> {
+    New { genome: &'a Path, out: &'a Path },
+    Append(&'a append::Batch<'a>),
+}
+impl<'a> Target<'a> {
+    /// Folder that is written.
+    pub fn out(&self) -> &'a Path {
+        match self {
+            Target::New { out, .. } => out,
+            Target::Append(b) => &b.folder,
+        }
+    }
+    /// The store as the user named it.
+    pub fn store(&self) -> &'a Path {
+        match self {
+            Target::New { out, .. } => out,
+            Target::Append(b) => b.store,
+        }
+    }
+    pub fn known(&self) -> Option<&'a Joined> {
+        match self {
+            Target::New { .. } => None,
+            Target::Append(b) => Some(b.known),
+        }
+    }
+    pub fn genome(&self) -> Reference {
+        match self {
+            Target::New { genome, .. } => Reference::fasta(genome),
+            Target::Append(b) => b.known.parts[b.known.parts.len() - 1].rf.reference(),
+        }
+    }
+}
 
 enum From {
     Bam(Stream),
-    Fastq(Runs),
+    Sorted(Runs),
 }
 /// Reads of one rat in coordinate order, from a BAM or from sorted runs of placed FASTQ reads.
 pub struct Source {
     s: From,
     q: VecDeque<Vec<u8>>,
+    /// The file, for messages.
+    name: String,
     pub header: String,
     refs: Vec<(String, u32)>,
     bases: f64,
@@ -56,20 +94,29 @@ pub struct Source {
     skipped: u64,
 }
 impl Source {
-    pub fn bam(p: &Path, batch: usize) -> Self {
+    pub fn bam(p: &Path, batch: usize, skip: bool) -> Self {
         let mut s = Stream::open(p);
         s.batch = batch;
         let (header, refs, bases) = (std::mem::take(&mut s.header), std::mem::take(&mut s.refs), s.bytes as f64 / 0.67);
-        Source { s: From::Bam(s), q: VecDeque::new(), header, refs, bases, skip: false, skipped: 0 }
+        Source { s: From::Bam(s), q: VecDeque::new(), name: shown(p), header, refs, bases, skip, skipped: 0 }
     }
-    pub fn runs(r: Runs, header: String, refs: Vec<(String, u32)>) -> Self {
-        Source { bases: r.bases, s: From::Fastq(r), q: VecDeque::new(), header, refs, skip: false, skipped: 0 }
+    pub fn runs(r: Runs, name: &Path, header: String, refs: Vec<(String, u32)>) -> Self {
+        Source {
+            bases: r.bases,
+            s: From::Sorted(r),
+            q: VecDeque::new(),
+            name: shown(name),
+            header,
+            refs,
+            skip: false,
+            skipped: 0,
+        }
     }
     fn more(&mut self) -> bool {
         let r = loop {
             let r = match &mut self.s {
                 From::Bam(s) => s.record(),
-                From::Fastq(s) => s.record(),
+                From::Sorted(s) => s.record(),
             };
             match &r {
                 Some(r) if self.skip && u16at(r, 14) & 0x400 != 0 => self.skipped += 1,
@@ -87,6 +134,37 @@ impl Source {
     fn probe(&mut self, n: usize) {
         while self.q.len() < n && self.more() {}
     }
+    /// Whether the first reads and the header agree that the file is sorted by position. A header that names no order is
+    /// not enough to doubt it.
+    fn sorted(&mut self) -> bool {
+        self.probe(2000);
+        let order = self.header.lines().next().filter(|l| l.starts_with("@HD")).and_then(|l| l.split("\tSO:").nth(1));
+        let order = order.map_or("", |o| o.split('\t').next().unwrap());
+        self.q.iter().is_sorted_by_key(|r| key(r)) && !matches!(order, "queryname" | "unsorted")
+    }
+    /// The same reads by position, sorted on disk.
+    fn sort(mut self, at: PathBuf, bytes: usize) -> Self {
+        let mut runs = Runs::create(at);
+        let (mut recs, mut size) = (vec![], 0);
+        while !self.q.is_empty() || self.more() {
+            let r = self.q.pop_front().unwrap();
+            size += r.len() + 40; // 40: what a vector takes besides its content
+            recs.push(r);
+            if size >= bytes {
+                runs.add(&mut recs);
+                size = 0
+            }
+        }
+        runs.add(&mut recs);
+        let (first, rest) = self.header.split_once('\n').unwrap_or((&self.header, ""));
+        let header = if first.starts_with("@HD") {
+            let kept = first.split('\t').filter(|f| !["SO:", "GO:", "SS:"].iter().any(|x| f.starts_with(x)));
+            format!("{}\tSO:coordinate\n{rest}", kept.collect::<Vec<_>>().join("\t"))
+        } else {
+            format!("@HD\tVN:1.6\tSO:coordinate\n{}", self.header)
+        };
+        Source { s: From::Sorted(runs.start()), header, ..self }
+    }
     fn window(&mut self, w: usize, of: &(dyn Fn(&[u8]) -> usize + Sync)) -> Vec<Vec<u8>> {
         let mut o: Vec<Vec<u8>> = vec![];
         loop {
@@ -97,13 +175,80 @@ impl Source {
             let k = of(r);
             assert!(
                 k >= w && o.last().is_none_or(|p| k > w || i32at(p, 0) < 0 || i32at(p, 4) <= i32at(r, 4)),
-                "a BAM is not sorted by coordinate: run samtools sort on it first"
+                "{} looks sorted by position at first, but is not. Sort it, then convert again:\n{}",
+                self.name,
+                sort_commands(&[&self.name])
             );
             if k > w {
                 return o;
             }
             o.push(self.q.pop_front().unwrap())
         }
+    }
+    /// Reads without a position, which come last: about `n` at a time, with mates that lie side by side kept together.
+    /// Also tells whether these are the last ones.
+    fn rest(&mut self, n: usize) -> (Vec<Vec<u8>>, bool) {
+        let mut o: Vec<Vec<u8>> = vec![];
+        let mut plain = true;
+        loop {
+            if self.q.is_empty() && !self.more() {
+                return (o, true);
+            }
+            let r = self.q.front().unwrap();
+            assert!(
+                i32at(r, 0) < 0,
+                "{} has reads with a position after reads without one. Sort it, then convert again:\n{}",
+                self.name,
+                sort_commands(&[&self.name])
+            );
+            if o.len() >= n && plain && view(r).name != view(&o[o.len() - 1]).name {
+                return (o, false);
+            }
+            plain &= i32at(r, 4) == -1; // others are put in order within their piece, so that must be the last one
+            o.push(self.q.pop_front().unwrap())
+        }
+    }
+}
+/// Records of consecutive samples that are encoded together.
+struct Step {
+    /// The sample of the first of them.
+    first: usize,
+    recs: Vec<Vec<Vec<u8>>>,
+    /// More reads of the last of these samples follow in the next step.
+    open: bool,
+    /// Nothing follows.
+    end: bool,
+}
+/// Reads without a position, for a few samples at a time. There can be many, so they are never in memory together.
+#[derive(Default)]
+struct Rest {
+    ready: VecDeque<(Vec<Vec<u8>>, bool)>,
+    /// The sample at the front of `ready`.
+    first: usize,
+    asked: usize,
+}
+impl Rest {
+    /// Reads of one sample per piece. Fixed, so that the store does not depend on the computer.
+    const PIECE: usize = 1 << 16;
+    fn next(&mut self, src: &mut [Source]) -> Step {
+        if self.ready.is_empty() {
+            let to = (self.asked + rayon::current_num_threads().clamp(1, 16)).min(src.len());
+            let new: Vec<_> = src[self.asked..to].par_iter_mut().map(|s| s.rest(Self::PIECE)).collect();
+            self.ready.extend(new);
+            self.asked = to
+        }
+        let mut step = Step { first: self.first, recs: vec![], open: false, end: false };
+        while let Some((r, done)) = self.ready.pop_front() {
+            step.recs.push(r);
+            if !done {
+                self.ready.push_front(src[self.first].rest(Self::PIECE));
+                step.open = true;
+                return step;
+            }
+            self.first += 1
+        }
+        step.end = self.first == src.len();
+        step
     }
 }
 
@@ -145,7 +290,7 @@ fn fragments_are_smaller(src: &[Source], dist: i64) -> bool {
                 by_read[3].extend(mate[i].to_le_bytes())
             }
         }
-        let p = Place::encode(&pos, &flag, &mate).unwrap_or_else(|| Place::listed(pos, flag, mate));
+        let p = Place::encode(&pos, &flag, &mate, true).unwrap_or_else(|| Place::listed(pos, flag, mate));
         for (o, d) in by_fragment.iter_mut().zip(p.columns()) {
             o.extend(d)
         }
@@ -218,10 +363,32 @@ impl Pile {
             }
         })
     }
-    /// Patches (position, most common base) and positions where reads disagree, for genome offsets a..b.
-    fn call(&self, rf: &Reference, a: usize, b: usize, min: u32) -> Vec<(u32, Option<u8>, Option<u8>)> {
+    /// Count what some of the stored reads of these windows show, so that new ones are judged with them.
+    fn recall(&mut self, known: &Joined, windows: std::ops::Range<usize>, end: usize) {
+        let n = (end.max(self.g0) - self.g0) * 4;
+        if self.c.len() < n {
+            self.c.resize_with(n, || AtomicU32::new(0))
+        }
+        let (c, g0) = (&self.c, self.g0);
+        known.census(windows, KNOWN_DEPTH, &|g, b, n| {
+            if let Some(c) = g.checked_sub(g0).and_then(|g| c.get(g * 4 + b as usize)) {
+                c.fetch_add(n, Relaxed); // wraps for a negative number
+            }
+        })
+    }
+    /// Patches (position, most common base) and positions where reads disagree, for genome offsets a..b. `known` tells
+    /// which positions are already recorded as varying.
+    fn call(
+        &self,
+        rf: &Reference,
+        a: usize,
+        b: usize,
+        min: u32,
+        known: &[u64],
+    ) -> Vec<(usize, Option<u8>, Option<u8>)> {
         (a..b)
             .into_par_iter()
+            .filter(|p| known.is_empty() || known[p / 64] >> (p % 64) & 1 == 0)
             .filter_map(|p| {
                 let k: [u32; 4] = std::array::from_fn(|b| self.get(p, b));
                 let d: u32 = k.iter().sum();
@@ -234,15 +401,15 @@ impl Pile {
                         top = b
                     }
                 }
-                let r = rf.seq[p] as usize;
-                if r < 4 && k[r] == k[top] {
-                    top = r
+                let r = rf.code[p] as usize;
+                if r < 4 && (k[r] == k[top] || r != rf.seq[p] as usize) {
+                    top = r // also when an earlier batch has replaced the published base already
                 }
                 let alt = (0..4).filter(|&b| b != top).max_by_key(|&b| k[b]).unwrap();
                 let patch = if top != r && k[top] >= 3 { Some(top as u8) } else { None };
                 let vary = if k[alt] >= min.max(d / 100) { Some(alt as u8) } else { None };
                 if patch.is_some() || vary.is_some() {
-                    Some((p as u32, patch, vary))
+                    Some((p, patch, vary))
                 } else {
                     None
                 }
@@ -266,8 +433,15 @@ pub struct Fix {
     on: bool,
     pub log: bool,
 }
+/// How many stored reads per position are looked at when samples are appended. More take longer and change little.
+const KNOWN_DEPTH: usize = 60;
 const PRIOR: f64 = 0.002; // chance that a given base differs from the cohort's common base for a real reason
 impl Fix {
+    fn varies(&mut self, p: usize, alt: u8) {
+        self.vary[p / 64] |= 1 << (p % 64);
+        self.alt[0][p / 64] |= (alt as u64 & 1) << (p % 64);
+        self.alt[1][p / 64] |= (alt as u64 >> 1) << (p % 64);
+    }
     /// Call `f(offset, second base)` for every varying position in genome range a..b.
     #[inline]
     fn crossings(&self, a: usize, b: usize, mut f: impl FnMut(usize, u8)) {
@@ -341,15 +515,17 @@ impl Fix {
             self.err[q] = (t[q][1] as f64 + 100.0 * stated) / (t[q][0] as f64 + 100.0)
         }
     }
-    /// Probability that base `b` of quality `q`, seen at genome offset `g`, is a sequencing error.
-    fn p_error(&self, g: usize, b: u8, q: u8, common: u8) -> f64 {
+    /// Probability that base `b` of quality `q`, seen at genome offset `g`, is a sequencing error. `set` has one bit for
+    /// each base that the read allows there: all four for N, two for R.
+    fn p_error(&self, g: usize, b: u8, set: u8, q: u8, common: u8) -> f64 {
         if !self.on || common > 3 || self.vary[g / 64] >> (g % 64) & 1 == 1 {
             return 0.0;
         }
-        if b > 3 {
-            return 1.0;
-        }
         let c = |b: usize| self.pile.get(g, b) as f64;
+        if b > 3 {
+            // an uncertain base takes the common one only when it allows that base and other reads show it
+            return (set >> common & 1 == 1 && (0..4).map(c).sum::<f64>() >= 3.0) as u8 as f64;
+        }
         let own = (q >= 20) as u8 as f64;
         let s = (c(b as usize) - own).max(0.0);
         let d = (0..4).map(c).sum::<f64>() - own;
@@ -409,7 +585,7 @@ impl Clock {
     }
 }
 
-const H: usize = 47;
+const H: usize = 50;
 const HOT: [&str; H] = [
     "reads/pos",
     "reads/flag",
@@ -458,8 +634,10 @@ const HOT: [&str; H] = [
     "extra/base",
     "branch/allele",
     "templates/source",
+    "ambiguous/read",
+    "ambiguous/offset",
+    "ambiguous/code",
 ];
-const D_IUPAC_MSG: &str = "ambiguous base other than N: not supported by the prototype";
 #[derive(Default)]
 struct Cell {
     links: Vec<(Vec<u8>, u32)>,
@@ -541,9 +719,14 @@ impl Cell {
                         == v.seq.len()
             );
             sq.clear();
-            for &x in &v.seq {
+            for (k, &x) in v.seq.iter().enumerate() {
                 let c = CODE[x as usize];
-                assert!(NIB[c as usize] == x, "{D_IUPAC_MSG}");
+                if NIB[c as usize] != x {
+                    // R, Y and so on count as N, and which bases they allow is listed
+                    h[47].extend((i as u64).to_le_bytes());
+                    h[48].extend((k as u16).to_le_bytes());
+                    h[49].push(x)
+                }
                 sq.push(c)
             }
             let seen = if fix.is_some() { sq.clone() } else { vec![] }; // tags describe the read as the aligner saw it
@@ -562,7 +745,7 @@ impl Cell {
                                     let c = rf.code[g];
                                     if b != c {
                                         odd += (b < 4) as u32;
-                                        if f.p_error(g, b, v.qual[qp + k], c) >= f.min_p {
+                                        if f.p_error(g, b, v.seq[qp + k], v.qual[qp + k], c) >= f.min_p {
                                             nfix += 1;
                                             h[28].extend(((qp + k) as u16).to_le_bytes());
                                             h[29].push(b);
@@ -877,7 +1060,8 @@ impl Cell {
             ms.push(i32at(&e.hot[7], 4 * i) as u32)
         }
         if by_fragment {
-            let p = Place::encode(&ps, &fs, &ms).unwrap_or_else(|| Place::listed(ps, fs, ms));
+            let p = Place::encode(&ps, &fs, &ms, recs.first().is_none_or(|r| i32at(r, 0) >= 0))
+                .unwrap_or_else(|| Place::listed(ps, fs, ms));
             for (o, d) in e.hot[34..42].iter_mut().zip(p.columns()) {
                 *o = d
             }
@@ -914,22 +1098,82 @@ impl Edge {
     }
 }
 
-pub fn convert(bams: &[PathBuf], fa: &Path, out: &Path, o: &Opts) -> Vec<(String, usize)> {
-    let batch = (4 * rayon::current_num_threads() / bams.len().max(1)).clamp(1, 64);
-    run(bams.iter().map(|b| Source::bam(b, batch)).collect(), bams, fa, out, o)
+/// A path or link for messages, without the signature of a link.
+fn shown(p: &Path) -> String {
+    crate::remote::public(&p.to_string_lossy()).to_string()
 }
-pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &Opts) -> Vec<(String, usize)> {
+/// Shell commands that sort these files into the folder `sorted`. The file names stay, because they name the samples.
+fn sort_commands(files: &[&String]) -> String {
+    let quote = |s: &str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:\\".contains(c);
+        if s.chars().all(plain) {
+            s.to_string()
+        } else {
+            format!("\"{s}\"")
+        }
+    };
+    let one = |f: &&String| {
+        let name = f.rsplit(['/', '\\']).next().unwrap();
+        format!("  samtools sort -@ 4 -o {} {}", quote(&format!("sorted/{name}")), quote(f))
+    };
+    ["  mkdir sorted".to_string()].into_iter().chain(files.iter().map(one)).collect::<Vec<_>>().join("\n")
+}
+/// BAM files into a store. Files that are not sorted by position are sorted on the way, with a note.
+pub fn convert(bams: &[PathBuf], to: Target, o: &Opts) -> Vec<(String, usize)> {
+    let batch = (4 * rayon::current_num_threads() / bams.len().max(1)).clamp(1, 64);
+    let mut src: Vec<Source> = bams.iter().map(|b| Source::bam(b, batch, o.drop_duplicates)).collect();
+    let names: Vec<String> = bams.iter().map(|b| stem(b)).collect();
+    let sorted: Vec<bool> = src.par_iter_mut().map(|s| s.sorted()).collect();
+    let files: Vec<&String> = src.iter().zip(&sorted).filter(|x| !x.1).map(|x| &x.0.name).collect();
+    if files.is_empty() {
+        return run(src, &names, to, o);
+    }
+    let what = format!(
+        "{} of {} BAM files are not sorted by position:\n  {}",
+        files.len(),
+        bams.len(),
+        files.iter().map(|f| f.as_str()).collect::<Vec<_>>().join("\n  ")
+    );
+    let how = sort_commands(&files);
+    assert!(!o.names, "{what}\nThe exact mode keeps the order of the reads, so sort them first:\n{how}");
+    eprintln!("warning: {what}\nSorting them now. This takes extra time and disk space on every conversion. To sort them once:\n{how}");
+    let temp = Temp::create(to.store(), o);
+    let src = src
+        .into_iter()
+        .zip(sorted)
+        .enumerate()
+        .map(|(i, (s, ok))| if ok { s } else { s.sort(temp.0.join(i.to_string()), o.sort_bytes) })
+        .collect();
+    run(src, &names, to, o)
+}
+pub fn run(mut src: Vec<Source>, names: &[String], to: Target, o: &Opts) -> Vec<(String, usize)> {
     let mut clock = Clock::new();
-    let rf = Reference::fasta(fa);
+    let (known, rf) = (to.known(), to.genome());
     clock.lap("load the genome");
     let ns = src.len();
     let order: Vec<(String, usize)> = src[0].refs.iter().map(|r| (r.0.clone(), r.1 as usize)).collect();
-    for (s, n) in src.iter().zip(names) {
+    for (i, n) in names.iter().enumerate() {
+        assert!(
+            !names[..i].contains(n),
+            "two samples are called {n}: samples are named after their files, so rename one"
+        )
+    }
+    for s in &src {
         assert!(
             s.refs.iter().map(|r| (&r.0, r.1 as usize)).eq(order.iter().map(|r| (&r.0, r.1))),
             "{} was aligned to another genome, or lists its contigs in another order, than {}",
-            n.display(),
-            names[0].display()
+            s.name,
+            src[0].name
+        )
+    }
+    if known.is_some() {
+        let same = (0..rf.names.len())
+            .map(|t| (&rf.names[t], rf.start[t + 1] - rf.start[t]))
+            .eq(order.iter().map(|r| (&r.0, r.1)));
+        assert!(
+            same,
+            "{} was aligned to another genome than the store, or lists its contigs in another order",
+            src[0].name
         )
     }
     // reads are sorted in the order of the BAM header, so the genome follows that order
@@ -939,7 +1183,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
             "--qual=sites needs a FASTA with its contigs in the same order as the BAMs"
         )
     }
-    let mut rf = rf.reorder(&order);
+    let mut rf = if known.is_some() { rf } else { rf.reorder(&order) };
     let glen = rf.seq.len();
     // genome windows, plus one last window for reads with no position
     let mut win0 = vec![0usize];
@@ -966,10 +1210,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         let a = starts[t] + (w - win0[t]) * o.window;
         (a, (a + o.window).min(starts[t + 1]))
     };
-    src.par_iter_mut().for_each(|s| {
-        s.skip = o.drop_duplicates;
-        s.probe(2000)
-    });
+    src.par_iter_mut().for_each(|s| s.probe(2000));
     let l = o.read_len.unwrap_or_else(|| {
         let v: Vec<usize> = src.iter().flat_map(|s| &s.q).map(|r| i32at(r, 16) as usize).collect();
         let (lo, hi) = (*v.iter().min().expect("no reads"), *v.iter().max().unwrap());
@@ -994,7 +1235,8 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
     let frags = o.profile != Profile::Open && fragments_are_smaller(&src, dist);
     let (usual, common) = usual_quality(&src);
     // the cohort can only judge its own reads when enough of them overlap
-    let depth = src.iter().map(|s| s.bases).sum::<f64>() / glen as f64;
+    let stored = known.map_or(0.0, |k| (k.n_reads() * k.cycles) as f64);
+    let depth = (src.iter().map(|s| s.bases).sum::<f64>() + stored) / glen as f64;
     let small = o.auto_fallback && depth < 10.0;
     if small {
         eprintln!("note: only about {depth:.0} pooled reads per position, so all qualities are kept and no bases are corrected (ask for --qual=auto or --correct to override)")
@@ -1017,11 +1259,23 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         on: correct.is_some(),
         log: o.undo_log,
     };
-    let mut keep = Quals::Sites { keep: vec![0u64; if auto { bits } else { 0 }], below };
-    let (mut patch, mut sites): (Vec<(u32, u8)>, Vec<u32>) = (vec![], vec![]);
+    if let Some(known) = known.filter(|_| pass) {
+        // positions that are known to vary stay so, with the same second base
+        let k = known.sites();
+        for (&p, &alt) in k.at.iter().zip(&k.second) {
+            fix.varies(p, alt)
+        }
+        for (q, rate) in known.error_rates() {
+            fix.seen[q] = [1 << 20, (rate * (1u64 << 20) as f64) as u64]
+        }
+    }
+    // the same positions, for telling them from new ones
+    let old = if known.is_some() { fix.vary.clone() } else { vec![] };
+    let mut keep = Quals::Sites { keep: if auto { fix.vary.clone() } else { vec![] }, below };
+    let (mut patch, mut sites): (Vec<(usize, u8)>, Vec<usize>) = (vec![], vec![]);
     let mut alts: Vec<u8> = vec![];
     // ---- arrays ----
-    let mut st = Store::create(out, o.profile);
+    let mut st = Store::create(to.out(), o.profile);
     st.shard_bytes = o.shard_bytes;
     let none = json!({});
     let coded = o.profile != Profile::Open;
@@ -1079,6 +1333,9 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
                 ("singles", _) => ("uint32", WC, "single"),
                 ("order", "row") => ("uint32", WC, "reordered"),
                 ("order", _) => ("uint16", WC, "reordered"),
+                ("ambiguous", "read") => ("uint64", WC, "ambiguous_base"),
+                ("ambiguous", "offset") => ("uint16", WC, "ambiguous_base"),
+                ("ambiguous", _) => ("uint8", WC, "ambiguous_base"),
                 _ => ("uint8", EC, "literal_base"),
             };
             let mut a = Arr::new(k, dt, None, ch, Kind::Plain, json!(0), &[dim], none.clone());
@@ -1147,7 +1404,8 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         src.iter().map(|s| Sources::new(s.q.iter().map(|r| view(r)).map(|v| (v.name, v.tags)), use_groups)).collect();
     let mut read_ptr = vec![0u64];
     let mut cellp: [Vec<u64>; 3] = [vec![0], vec![0], vec![0]];
-    let mut branches = vec![0u64];
+    let mut cellt = [0u64; 3];
+    let (mut branches, mut crossed) = (vec![0u64], 0u64);
     let (mut nread, mut nt) = (0u64, 0u64);
     let mut ahead: VecDeque<Vec<Vec<Vec<u8>>>> = VecDeque::new();
     let (mut loaded, mut piled, mut done) = (0usize, 0usize, 0usize);
@@ -1167,8 +1425,11 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
             .unwrap_or(0)
     };
     clock.lap("probe the files");
-    for w in 0..nw {
-        while loaded <= w {
+    let mut rest = Rest::default();
+    let mut soon: Option<Step> = None;
+    let mut w = 0;
+    loop {
+        while loaded <= w && w < nw - 1 {
             let r = load(&mut src, loaded);
             ahead.push_back(r);
             loaded += 1
@@ -1182,9 +1443,12 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
                     let r = &ahead[piled - w];
                     let e = reach(&rf, r).max(span(piled).1);
                     fix.pile.add(r, &rf, e);
+                    if let Some(k) = known.filter(|_| piled < nw - 1) {
+                        fix.pile.recall(k, piled..piled + 1, e)
+                    }
                     piled += 1
                 }
-                if loaded == nw || span(loaded - 1).1 >= end {
+                if loaded == nw - 1 || span(loaded - 1).1 >= end {
                     break;
                 }
                 let r = load(&mut src, loaded);
@@ -1192,20 +1456,18 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
                 loaded += 1
             }
             let to = span(loaded - 1).1.max(done);
-            for (p, b, vary) in fix.pile.call(&rf, done, to, min) {
+            for (p, b, vary) in fix.pile.call(&rf, done, to, min, &old) {
                 if let Some(b) = b {
                     patch.push((p, b));
-                    rf.code[p as usize] = b
+                    rf.code[p] = b
                 }
                 if let Some(alt) = vary {
                     sites.push(p);
                     alts.push(alt);
-                    fix.vary[p as usize / 64] |= 1 << (p % 64);
-                    fix.alt[0][p as usize / 64] |= (alt as u64 & 1) << (p % 64);
-                    fix.alt[1][p as usize / 64] |= (alt as u64 >> 1) << (p % 64);
+                    fix.varies(p, alt);
                     if let Quals::Sites { keep, .. } = &mut keep {
                         if auto {
-                            keep[p as usize / 64] |= 1 << (p % 64)
+                            keep[p / 64] |= 1 << (p % 64)
                         }
                     }
                 }
@@ -1216,17 +1478,23 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
             }
         }
         clock.lap("study the cohort");
-        let recs = ahead.pop_front().unwrap();
+        let tail = w == nw - 1;
+        let Step { first, recs, open, end } = if tail {
+            soon.take().unwrap_or_else(|| rest.next(&mut src))
+        } else {
+            Step { first: 0, recs: ahead.pop_front().unwrap(), open: false, end: false }
+        };
         if piled <= w {
             piled = w + 1
         }
         let policy = if auto { &keep } else { asked };
         let fx = if fix.on { Some(&fix) } else { None };
-        let cells: Vec<Cell> = recs
+        let mut cells: Vec<Cell> = recs
             .into_par_iter()
-            .zip(&mut sources)
+            .zip(&mut sources[first..])
             .enumerate()
             .map(|(s, (r, from))| {
+                let s = first + s;
                 Cell::build(
                     &r,
                     &rf,
@@ -1279,20 +1547,36 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
             })
             .collect();
         let before = nread as usize;
-        let mut t0 = vec![0u64; ns];
-        for (s, c) in cells.iter().enumerate() {
+        let (mut t0, mut r0) = (vec![0u64; ns], vec![0u64; ns]);
+        for (s, c) in cells.iter_mut().enumerate() {
+            let ends = !open || s + 1 < maps.len();
             if frags {
-                for (p, (h, w)) in cellp.iter_mut().zip([(36, 1), (38, 2), (41, 2)]) {
-                    p.push(p.last().unwrap() + (c.hot[h].len() / w) as u64)
+                // `order/row` counts from the start of the cell, which may lie in an earlier piece
+                let from = (nread - read_ptr[read_ptr.len() - 1]) as u32;
+                if from > 0 {
+                    c.hot[40] =
+                        c.hot[40].chunks_exact(4).flat_map(|x| (i32at(x, 0) as u32 + from).to_le_bytes()).collect()
+                }
+                for ((p, t), (h, w)) in cellp.iter_mut().zip(&mut cellt).zip([(36, 1), (38, 2), (41, 2)]) {
+                    *t += (c.hot[h].len() / w) as u64;
+                    if ends {
+                        p.push(*t)
+                    }
                 }
             }
-            branches.push(branches.last().unwrap() + c.hot[45].len() as u64);
+            crossed += c.hot[45].len() as u64;
+            if ends {
+                branches.push(crossed)
+            }
             t0[s] = nt;
+            r0[s] = nread;
             nt += c.nt as u64;
             nread += c.n as u64;
-            read_ptr.push(nread);
+            if ends {
+                read_ptr.push(nread)
+            }
             for (k, i) in &c.links {
-                links[s].insert(k.clone(), t0[s] + *i as u64);
+                links[first + s].insert(k.clone(), t0[s] + *i as u64);
             }
         }
         let n = nread as usize - before;
@@ -1325,6 +1609,11 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
                             for x in d.chunks_exact(8) {
                                 let v = u64::from_le_bytes(x.try_into().unwrap());
                                 o.extend(if v & NEW != 0 { t0[s] + (v & !NEW) } else { v }.to_le_bytes())
+                            }
+                        }
+                        "ambiguous/read" => {
+                            for x in d.chunks_exact(8) {
+                                o.extend((r0[s] + u64::from_le_bytes(x.try_into().unwrap())).to_le_bytes())
                             }
                         }
                         _ => o.extend_from_slice(d),
@@ -1393,7 +1682,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         let q = arrs[ix("reads/qual")].as_mut().unwrap();
         if q.hold {
             q.push(&st, &hot[ix("reads/qual")]);
-            if q.raw().len() / l >= 40_000 || w == nw - 1 {
+            if q.raw().len() / l >= 40_000 || end {
                 let nr = q.raw().len() / l;
                 let step = (nr / 40_000).max(1);
                 let sample: Vec<u8> = q.raw().chunks(l).step_by(step).flatten().copied().collect();
@@ -1479,15 +1768,30 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
                 })
             },
             // judging a window needs the one after it, so stay two ahead when the cohort is studied
-            || if loaded < nw && loaded <= w + 1 + pass as usize { Some(load(&mut src, loaded)) } else { None },
+            || {
+                if end {
+                    (None, None)
+                } else if w + 1 >= nw - 1 {
+                    (None, Some(rest.next(&mut src)))
+                } else if loaded < nw - 1 && loaded <= w + 1 + pass as usize {
+                    (Some(load(&mut src, loaded)), None)
+                } else {
+                    (None, None)
+                }
+            },
         );
-        if let Some(r) = next {
+        if let Some(r) = next.0 {
             ahead.push_back(r);
             loaded += 1
         }
+        soon = next.1;
         cells.into_par_iter().for_each(drop);
         hot.into_par_iter().for_each(drop);
-        clock.lap("compress, write, read ahead")
+        clock.lap("compress, write, read ahead");
+        if end {
+            break;
+        }
+        w += !tail as usize
     }
     // ---- finish ----
     if o.drop_duplicates {
@@ -1568,10 +1872,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
     let every: Vec<u64> = read_ptr.iter().copied().step_by(1024).collect();
     quiet("index/read_ptr_coarse", "uint64", &b64(&every), 65536, "read_ptr_chunk", "every 1024th value of read_ptr");
     let blocks = glen.div_ceil(crate::genome::BLOCK) + 1;
-    for (name, at) in [
-        ("site", sites.iter().map(|&p| p as usize).collect::<Vec<_>>()),
-        ("patch", patch.iter().map(|x| x.0 as usize).collect()),
-    ] {
+    for (name, at) in [("site", sites.clone()), ("patch", patch.iter().map(|x| x.0).collect())] {
         if !at.is_empty() {
             let p: Vec<u64> =
                 (0..blocks).map(|b| at.partition_point(|&p| p < b * crate::genome::BLOCK) as u64).collect();
@@ -1693,11 +1994,21 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
     put!("dict/cigar_ptr", "uint64", &b64(&cp), 65536, 0, "cigar_edge", none.clone());
     put!("dict/cigar_op", "uint32", &co, 65536, 0, "cigar_op", none.clone());
     let contigs: Vec<Value> = (0..rf.names.len()).map(|t| json!({"name":rf.names[t],"length":rf.start[t+1]-rf.start[t],"crc32c":format!("{:08x}", crc32c::crc32c(&rf.seq[rf.start[t]..rf.start[t+1]]))})).collect();
+    // genome offsets take 32 bits as long as that is enough
+    let big = glen > 1 << 32;
+    let offsets = |v: &mut dyn Iterator<Item = usize>| -> Vec<u8> {
+        if big {
+            v.flat_map(|p| (p as u64).to_le_bytes()).collect()
+        } else {
+            v.flat_map(|p| (p as u32).to_le_bytes()).collect()
+        }
+    };
+    let wide = if big { "uint64" } else { "uint32" };
     if !patch.is_empty() {
         put!(
             "consensus/position",
-            "uint32",
-            &patch.iter().flat_map(|x| x.0.to_le_bytes()).collect::<Vec<u8>>(),
+            wide,
+            &offsets(&mut patch.iter().map(|x| x.0)),
             4096,
             0,
             "patch",
@@ -1708,8 +2019,8 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
     if !sites.is_empty() {
         put!(
             "consensus/variable_position",
-            "uint32",
-            &sites.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+            wide,
+            &offsets(&mut sites.iter().copied()),
             4096,
             0,
             "site",
@@ -1725,7 +2036,7 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
             json!({"long_name":"the base that branch 1 stands for","flag_values":[0,1,2,3],"flag_meanings":"A C G T"})
         )
     }
-    if o.embed_ref {
+    if o.embed_ref && known.is_none() {
         put!(
             "reference/base",
             "uint8",
@@ -1756,14 +2067,18 @@ pub fn run(mut src: Vec<Source>, names: &[PathBuf], fa: &Path, out: &Path, o: &O
         "corrections",
         "extra",
         "branch",
+        "ambiguous",
     ] {
         if st.root.join(g).is_dir() {
             st.group(g, none.clone())
         }
     }
     let text = |v: &Vec<Vec<u8>>| v.iter().map(|x| String::from_utf8_lossy(x).to_string()).collect::<Vec<_>>();
-    st.finish(json!({"seqzarr":{"version":VERSION,"layout":"short","read_length":fixed_len,"reads_per_chunk":RC,"window":o.window,"pair_distance":dist,"base_differences":if graph {"branches"} else {"list"},"placement":if frags {"fragments"} else if coded {"pair_codes"} else {"plain"},"contigs":contigs,"reference":if o.embed_ref {"embedded"} else {"external"},
-        "samples":names.iter().map(|b| stem(b)).collect::<Vec<_>>(),"headers":src.iter().map(|b| b.header.clone()).collect::<Vec<_>>(),"rg_ids":rgs.iter().map(|r| String::from_utf8_lossy(r).trim_end_matches('\0').to_string()).collect::<Vec<_>>(),"tag_sets":text(&sdict.1),"quality_policy":policy_text,"usual_quality":if auto || matches!(asked, Quals::Sites { .. }) { json!(usual) } else { Value::Null },
+    let version = if big || st.root.join("ambiguous").is_dir() { NEWEST } else { VERSION };
+    let ask =
+        json!({"quality_policy":o.policy_text,"correct":o.correct,"consensus":o.consensus,"by_depth":o.auto_fallback});
+    st.finish(json!({"seqzarr":{"version":version,"asked":ask,"layout":"short","read_length":fixed_len,"reads_per_chunk":RC,"window":o.window,"pair_distance":dist,"base_differences":if graph {"branches"} else {"list"},"placement":if frags {"fragments"} else if coded {"pair_codes"} else {"plain"},"contigs":contigs,"reference":if known.is_some() {"store"} else if o.embed_ref {"embedded"} else {"external"},
+        "samples":names,"headers":src.iter().map(|b| b.header.clone()).collect::<Vec<_>>(),"rg_ids":rgs.iter().map(|r| String::from_utf8_lossy(r).trim_end_matches('\0').to_string()).collect::<Vec<_>>(),"tag_sets":text(&sdict.1),"quality_policy":policy_text,"usual_quality":if auto || matches!(asked, Quals::Sites { .. }) { json!(usual) } else { Value::Null },
         "base_correction":correct.map(|p| json!({"min_probability":p,"undo_log":o.undo_log,"measured_error_rate":fix.err[..42].iter().map(|x| (x * 1e6).round() / 1e6).collect::<Vec<_>>()})),"dropped_tags":o.drop_tags,"dropped_duplicates":if o.drop_duplicates { json!(src.iter().map(|s| s.skipped).collect::<Vec<_>>()) } else { Value::Null },"read_names":if o.names {"exact"} else {"row"},
         "runs":text(&pdict.1).iter().map(|t| { let f: Vec<&str> = t.split(':').collect(); json!({"instrument":f[0],"run":f.get(1),"flowcell":f.get(2)}) }).collect::<Vec<_>>(),
         "name_prefixes":text(&pdict.1)}}));

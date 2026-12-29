@@ -1,5 +1,5 @@
 //! Parts of a store: what a selection costs to download, saving it as a small store, and writing it as BAM.
-use crate::{bam::*, query::Rows, remote::*, store::*, zarr::*};
+use crate::{bam::*, joined::Joined, query::Rows, remote::*, store::*, zarr::*};
 use rayon::prelude::*;
 use serde_json::json;
 use std::{
@@ -85,6 +85,19 @@ impl Cohort {
         }
         (w, s)
     }
+    /// Ambiguous bases of these rows as they were sequenced: place among the rows, offset, and the bases they allow.
+    pub fn unsure(&self, r: &[Rows]) -> Vec<(usize, u16, u8)> {
+        let mut o = vec![];
+        let mut n = 0;
+        for &(a, b) in r.iter().filter(|r| r.0 < r.1) {
+            for (i, k, c) in self.ambiguous(a, b) {
+                let (rev, len) = (self.place(i, i + 1).1[0] & 16 != 0, self.lens(i, i + 1)[0]);
+                o.push(if rev { (n + i - a, len - 1 - k, complement(c)) } else { (n + i - a, k, c) })
+            }
+            n += b - a
+        }
+        o
+    }
     /// The arrays behind a column of the view.
     fn sources(&self, column: &str) -> Vec<String> {
         let z = &self.z;
@@ -116,7 +129,11 @@ impl Cohort {
         ];
         let tag = column.strip_prefix("tag_").map(|t| [format!("tags/{t}"), format!("tags/{t}_*")]);
         match column {
-            "seq" | "sequence" => o.extend(bases),
+            "seq" => o.extend(bases),
+            "sequence" => {
+                o.extend(bases);
+                o.push("ambiguous/*")
+            }
             "seq_original" => {
                 o.extend(bases);
                 o.extend(["corrections/*", "index/fix_ptr"])
@@ -213,7 +230,11 @@ impl Cohort {
     fn touch(&self, column: &str, a: usize, b: usize) {
         let l = self.z.arr("reads/qual")["shape"][1].as_u64().unwrap() as usize;
         match column {
-            "seq" | "sequence" => drop(self.seq_matrix(a, b, l)),
+            "seq" => drop(self.seq_matrix(a, b, l)),
+            "sequence" => {
+                self.seq_matrix(a, b, l);
+                self.ambiguous(a, b);
+            }
             "seq_original" => {
                 let mut c = self.clone();
                 c.original = true;
@@ -281,12 +302,14 @@ pub fn save(
     out: &Path,
     progress: impl Fn(usize, usize) + Sync,
 ) -> u64 {
+    crate::append::spare([from], out);
+    crate::append::outside(from, out);
     let rows = join(rows.iter().copied());
     let spool = PathBuf::from(format!("{}.part", out.to_string_lossy().trim_end_matches('/')));
     let log = Log::open(&spool, "part").unwrap_or_else(|e| panic!("cannot write to {}: {e}", spool.display()));
     let access = Access { cache_bytes: Some(64 << 20), cache_dir: None, ..access.clone() };
-    let c = Cohort::from_reader(Reader::open_with(from, &access, Some(log)), fasta);
-    let z = &c.z;
+    let j = Joined::from_reader(Reader::open_with(from, &access, Some(log)), fasta);
+    let z = &j.parts[0].z;
     // a spool of another selection of the same store is still useful; one of another store is not
     let id = spool.join("part-store.txt");
     match std::fs::read_to_string(&id) {
@@ -295,8 +318,95 @@ pub fn save(
         Err(_) => std::fs::write(&id, &z.id).unwrap(),
     }
     let far = z.far.as_ref().unwrap();
+    // one of these reads all that the others need
+    let covers = |x: &str| match x {
+        "sequence" => &["seq", "seq_original"][..],
+        "seq" => &["seq_original"],
+        "end" | "cigar" | "reverse" | "flag" | "mate_fwd" => &["seq", "sequence", "seq_original", "ref_pos"],
+        "n_corrected" => &["corrected"],
+        _ => &[],
+    };
+    let visit: Vec<&String> =
+        columns.iter().filter(|x| !columns.iter().any(|y| covers(x).contains(&y.as_str()))).collect();
+    let split = j.split(&rows);
+    let total = rows.iter().map(|r| r.1 - r.0).sum();
+    let done = AtomicUsize::new(0);
+    let mut windows = BTreeSet::new();
+    for (i, rows) in &split {
+        let c = &j.parts[*i];
+        for &(a, b) in rows {
+            windows.extend((c.ptr.cell(a)..c.ptr.edge(b)).map(|k| (k / c.ns) as u32))
+        }
+    }
+    j.run(|| {
+        for (i, rows) in &split {
+            gather(&j.parts[*i], rows, &visit, bam, &|n| progress(done.fetch_add(n, Relaxed) + n, total))
+        }
+        // the edges of every selected window, for later selections inside this one
+        for c in &j.parts {
+            for p in windows.iter().flat_map(|&w| [w as usize * c.ns, (w as usize + 1) * c.ns]) {
+                c.ptr.at(p);
+            }
+        }
+    });
+    let mut chunks: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (p, n) in far.watched() {
+        chunks.entry(p.to_string()).or_default().push(n as usize)
+    }
+    let mut st = Store::create(out, Profile::Fast);
+    let w: Vec<u8> = windows.iter().flat_map(|w| w.to_le_bytes()).collect();
+    for c in &j.parts {
+        let inside = &c.z.inside;
+        if !inside.is_empty() {
+            let mut a = c.z.meta["attributes"].clone();
+            a["seqzarr"]["selection"] = json!({});
+            // the root lists the files of all batches
+            a["seqzarr"]["integrity"] = json!({"content_id":c.content_id()});
+            st.group(inside.trim_end_matches('/'), a)
+        }
+        for (p, m) in c.z.meta["consolidated_metadata"]["metadata"].as_object().unwrap() {
+            let p = format!("{inside}{p}");
+            if m["node_type"] == "group" {
+                st.group(&p, m["attributes"].clone())
+            } else {
+                let read =
+                    |k: usize| far.log.as_ref().unwrap().get(&(p.as_str().into(), k as u64)).expect("spooled chunk");
+                st.copy(&p, m, chunks.get(&p).map_or(&[][..], |v| v), &read)
+            }
+        }
+        let name = format!("{inside}selection/windows");
+        let what = json!({"long_name":"genome windows with saved reads"});
+        let mut a = Arr::new(&name, "uint32", None, 65536, Kind::Plain, json!(0), &["saved_window"], what);
+        a.push(&st, &w);
+        a.close(&mut st);
+    }
+    let r: Vec<u8> = rows.iter().flat_map(|r| [r.0 as u64, r.1 as u64]).flat_map(|x| x.to_le_bytes()).collect();
+    let what = json!({"long_name":"saved rows of the read table: start, end, start, end, ..."});
+    let mut a = Arr::new("selection/rows", "uint64", None, 65536, Kind::Plain, json!(0), &["saved_edge"], what);
+    a.push(&st, &r);
+    a.close(&mut st);
+    for c in &j.parts {
+        st.group(&format!("{}selection", c.z.inside), json!({}))
+    }
+    let mut attrs = z.meta["attributes"].clone();
+    attrs["seqzarr"]["selection"] =
+        json!({"source":public(&from.to_string_lossy()),"reads":total,"columns":columns,"bam":bam});
+    let n = st.finish_copy(attrs);
+    drop(j);
+    for e in std::fs::read_dir(&spool).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with("part-") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let _ = std::fs::remove_dir(&spool);
+    n
+}
+
+/// Read what the columns need for these rows of one part, a few pieces at a time, for the side effect on the chunk store.
+fn gather(c: &Cohort, rows: &[Rows], visit: &[&String], bam: bool, tell: &(dyn Fn(usize) + Sync)) {
+    let z = &c.z;
     let mut steps: Vec<Rows> = vec![];
-    for g in groups(&rows) {
+    for g in groups(rows) {
         let (mut a, b) = (g[0].0, g[g.len() - 1].1);
         while a < b {
             let e = ((a / (RC * 8) + 1) * RC * 8).min(b);
@@ -311,87 +421,31 @@ pub fn save(
         .filter(|(_, m)| m["dimension_names"][0] == "read_chunk")
         .map(|(k, _)| k.clone())
         .collect();
-    // one of these reads all that the others need
-    let covers = |x: &str| match x {
-        "sequence" => &["seq", "seq_original"][..],
-        "seq" => &["seq_original"],
-        "end" | "cigar" | "reverse" | "flag" | "mate_fwd" => &["seq", "sequence", "seq_original", "ref_pos"],
-        "n_corrected" => &["corrected"],
-        _ => &[],
-    };
-    let visit: Vec<&String> =
-        columns.iter().filter(|x| !columns.iter().any(|y| covers(x).contains(&y.as_str()))).collect();
-    let done = AtomicUsize::new(0);
-    let mut windows = BTreeSet::new();
-    let mut samples = BTreeSet::new();
-    for &(a, b) in &rows {
-        for k in c.ptr.cell(a)..c.ptr.edge(b) {
-            windows.insert((k / c.ns) as u32);
-            samples.insert(k % c.ns);
-        }
-    }
-    c.run(|| {
-        for batch in steps.chunks(8) {
-            batch.par_iter().for_each(|&(a, b)| {
-                let mut w: Vec<(&str, usize, usize)> = edges.iter().map(|p| (&p[..], a / RC, b / RC + 2)).collect();
-                w.push(("reads/cigar_id", a, b));
-                z.warm(&w);
-                c.place(a, b);
-                for x in &visit {
-                    c.touch(x, a, b)
-                }
-                if bam {
-                    for k in c.ptr.cell(a)..c.ptr.edge(b) {
-                        c.rows(k / c.ns, c.ptr.at(k), c.ptr.at(k + 1));
-                    }
-                }
-                progress(done.fetch_add(b - a, Relaxed) + b - a, steps.iter().map(|s| s.1 - s.0).sum())
-            })
-        }
-        if bam {
-            for &s in &samples {
-                c.header(s);
+    let wanted = |a: usize, b: usize| rows.iter().map(|r| r.1.min(b).saturating_sub(r.0.max(a))).sum();
+    for batch in steps.chunks(8) {
+        batch.par_iter().for_each(|&(a, b)| {
+            let mut w: Vec<(&str, usize, usize)> = edges.iter().map(|p| (&p[..], a / RC, b / RC + 2)).collect();
+            w.push(("reads/cigar_id", a, b));
+            z.warm(&w);
+            c.place(a, b);
+            for x in visit {
+                c.touch(x, a, b)
             }
-        }
-        // the edges of every selected window, for later selections inside this one
-        let edge = |w: &u32| [*w as usize * c.ns, (*w as usize + 1) * c.ns];
-        for p in windows.iter().flat_map(edge) {
-            c.ptr.at(p);
-        }
-    });
-    let mut chunks: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (p, n) in far.watched() {
-        chunks.entry(p.to_string()).or_default().push(n as usize)
+            if bam {
+                for k in c.ptr.cell(a)..c.ptr.edge(b) {
+                    c.rows(k / c.ns, c.ptr.at(k), c.ptr.at(k + 1));
+                }
+            }
+            tell(wanted(a, b))
+        })
     }
-    let mut st = Store::create(out, Profile::Fast);
-    for (p, m) in z.meta["consolidated_metadata"]["metadata"].as_object().unwrap() {
-        if m["node_type"] == "group" {
-            st.group(p, m["attributes"].clone())
-        } else {
-            let read = |k: usize| far.log.as_ref().unwrap().get(&(p.as_str().into(), k as u64)).expect("spooled chunk");
-            st.copy(p, m, chunks.get(p).map_or(&[][..], |v| v), &read)
+    if bam {
+        let mut samples = BTreeSet::new();
+        for &(a, b) in rows {
+            samples.extend((c.ptr.cell(a)..c.ptr.edge(b)).map(|k| k % c.ns))
+        }
+        for s in samples {
+            c.header(s);
         }
     }
-    let w: Vec<u8> = windows.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let r: Vec<u8> = rows.iter().flat_map(|r| [r.0 as u64, r.1 as u64]).flat_map(|x| x.to_le_bytes()).collect();
-    for (name, dt, d, dim, what) in [
-        ("selection/windows", "uint32", w, "saved_window", "genome windows with saved reads"),
-        ("selection/rows", "uint64", r, "saved_edge", "saved rows of the read table: start, end, start, end, ..."),
-    ] {
-        let mut a = Arr::new(name, dt, None, 65536, Kind::Plain, json!(0), &[dim], json!({"long_name":what}));
-        a.push(&st, &d);
-        a.close(&mut st);
-    }
-    st.group("selection", json!({}));
-    let mut attrs = z.meta["attributes"].clone();
-    attrs["seqzarr"]["selection"] = json!({"source":public(&from.to_string_lossy()),"reads":rows.iter().map(|r| r.1 - r.0).sum::<usize>(),"columns":columns,"bam":bam});
-    let n = st.finish_copy(attrs);
-    drop(c);
-    for e in std::fs::read_dir(&spool).into_iter().flatten().flatten() {
-        if e.file_name().to_string_lossy().starts_with("part-") {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
-    let _ = std::fs::remove_dir(&spool);
-    n
 }

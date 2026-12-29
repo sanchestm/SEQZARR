@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.0
+
+- `seqzarr.append(STORE, samples)` (`seqzarr append`) adds BAMs or FASTQ files to a store. The samples that are there are not
+  rewritten: their files, row numbers and variants stay the same. New reads are judged together with stored ones, so batches
+  are about as small as when everything is converted together. An interrupted append leaves the store as it was.
+- Unsorted BAMs are sorted on the way instead of refused. A warning lists the files that need sorting and the `samtools` commands
+  that sort them for good. `mode="exact"` still refuses them, because it promises the order of the file.
+- Ambiguous bases such as R and Y are kept, with the bases each one allows, in every mode. `ds.sequence` and exported files show
+  the letter; `ds.seq` shows N.
+- An N becomes the cohort's common base only where at least 3 other reads show that base. Before, it also did so without any.
+- `ingest` works with genomes above 4.29 Gb, and places reads many times faster in a genome with long repeats: 80,000 rat reads
+  on 4 threads took 0.4 s instead of 7.3 s, with the same result.
+- Reads without a position no longer have to fit in memory together. 4 million of them took 0.5 GB instead of 5.4 GB.
+- Storing the genome no longer needs a further copy of it in memory: the 4.5 Gb test genome peaks at 9.6 GB, before 13.5 GB.
+- `ingest(..., embed_reference=False)` leaves the genome out of the store, as in `convert`.
+- An output that is also an input, or a folder that holds one, is refused. So is writing an export into the store it comes from.
+- Two samples with the same name are refused. `ingest` keeps the part of a sample name after a dot.
+- Store version 0.4 for stores with appended samples, ambiguous bases or genomes above 4.29 Gb; SeqZarr 0.5.1 and 0.6 refuse those
+  with a message. 0.6 reads all other new stores, and stores of all older versions can be opened and appended to.
+
 ## 0.6.0
 
 - Smaller stores. On real human genomes the default store shrinks by 10 to 12%, and by 41 to 45% when samples have several read

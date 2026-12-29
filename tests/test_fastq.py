@@ -158,8 +158,8 @@ def test_sorting_on_disk_changes_nothing(data, tmp_path):
         ids.add(json.loads((out / "zarr.json").read_text())["attributes"]["seqzarr"]["integrity"]["content_id"])
     assert len(ids) == 1 and not list(scratch.iterdir())
     bad = tmp_path / "bad.fq"
-    bad.write_text(r1.read_text().replace("A", "R"))
-    with pytest.raises(RuntimeError, match="ambiguous base"):
+    bad.write_text(r1.read_text().replace("A", "J"))
+    with pytest.raises(RuntimeError, match="is not a base"):
         seqzarr.ingest(tmp_path / "bad" / "x.zarr", data["fasta"], {"a": (bad, files["a"][1])})
     assert not list((tmp_path / "bad").iterdir())
 
@@ -190,7 +190,7 @@ def test_bad_fastq_is_a_python_exception(data, tmp_path):
         with pytest.raises(RuntimeError, match=why):
             seqzarr.ingest(tmp_path / "x.zarr", data["fasta"], {"a": (r1, bad)})
     seqzarr.ingest(tmp_path / "y.zarr", data["fasta"], {"a": (r1, r2)})
-    with pytest.raises(RuntimeError, match="no such sample"):
+    with pytest.raises(RuntimeError, match="no sample z in this store"):
         seqzarr.to_fastq(tmp_path / "y.zarr", "z", tmp_path / "1.fq", tmp_path / "2.fq")
 
 

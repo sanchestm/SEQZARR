@@ -74,17 +74,17 @@ pub struct Runs {
     next: BinaryHeap<Reverse<(Key, usize)>>,
     pub bases: f64,
 }
-type Key = (u32, i32);
-fn key(r: &[u8]) -> Key {
+pub type Key = (u32, i32);
+pub fn key(r: &[u8]) -> Key {
     (i32at(r, 0) as u32, i32at(r, 4))
 }
 impl Runs {
-    fn create(path: PathBuf) -> Self {
+    pub fn create(path: PathBuf) -> Self {
         File::create(&path).unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
         Runs { path, blocks: vec![], now: vec![], next: BinaryHeap::new(), bases: 0.0 }
     }
     /// Sort these records and append them as one run.
-    fn add(&mut self, recs: &mut Vec<Vec<u8>>) {
+    pub fn add(&mut self, recs: &mut Vec<Vec<u8>>) {
         if recs.is_empty() {
             return;
         }
@@ -126,7 +126,7 @@ impl Runs {
         recs.clear()
     }
     /// Go back to reading: load the first block of every run.
-    fn start(mut self) -> Self {
+    pub fn start(mut self) -> Self {
         self.now = vec![(vec![], 0); self.blocks.len()];
         for k in 0..self.blocks.len() {
             self.queue(k)
@@ -165,9 +165,9 @@ impl Runs {
 }
 
 /// Folder for the runs, removed at the end, also after an error.
-struct Temp(PathBuf);
+pub struct Temp(pub PathBuf);
 impl Temp {
-    fn create(out: &Path, o: &Opts) -> Self {
+    pub fn create(out: &Path, o: &Opts) -> Self {
         let name = out.file_name().map_or("store".into(), |n| n.to_string_lossy().to_string());
         let dir = o.temp.clone().unwrap_or_else(|| out.parent().unwrap_or(Path::new("")).into());
         let p = dir.join(format!("{name}.tmp-{}", std::process::id()));
@@ -184,23 +184,22 @@ impl Drop for Temp {
 /// Raw paired FASTQ straight into a store: place each pair by syncmers, sort, encode. No aligner and no BAM on disk.
 pub fn ingest(
     pairs: &[(PathBuf, PathBuf)],
-    names: &[PathBuf],
-    fa: &Path,
-    out: &Path,
+    names: &[String],
+    to: Target,
     o: &Opts,
 ) -> (Vec<(String, usize)>, usize, usize) {
     // a file that is missing should not be noticed hours later
     for p in pairs.iter().flat_map(|p| [&p.0, &p.1]) {
         Fastq::open(p);
     }
-    let mut rf = Reference::fasta(fa);
+    let mut rf = to.genome();
     rf.code = vec![]; // not used for placing reads
     let ix = Index::new(&rf);
     rf.seq = vec![]; // the index has its own packed copy
     let refs: Vec<(String, u32)> =
         (0..rf.names.len()).map(|t| (rf.names[t].clone(), (rf.start[t + 1] - rf.start[t]) as u32)).collect();
     let sq: String = refs.iter().map(|r| format!("@SQ\tSN:{}\tLN:{}\n", r.0, r.1)).collect();
-    let temp = Temp::create(out, o);
+    let temp = Temp::create(to.store(), o);
     let n = (o.sort_bytes / 2048).clamp(256, 65536);
     let (mut placed, mut total) = (0, 0);
     let src: Vec<Source> = pairs
@@ -208,7 +207,7 @@ pub fn ingest(
         .zip(names)
         .enumerate()
         .map(|(i, ((a, b), name))| {
-            let id = name.to_string_lossy().to_string();
+            let id = name.clone();
             let (mut a, mut b) = (Fastq::open(a), Fastq::open(b));
             let mut read = || {
                 let (x, y) = rayon::join(|| a.batch(n), || b.batch(n));
@@ -240,28 +239,24 @@ pub fn ingest(
             runs.add(&mut recs);
             let header =
                 format!("@HD\tVN:1.6\tSO:coordinate\n{sq}@RG\tID:{id}\tSM:{id}\n@PG\tID:seqzarr\tPN:seqzarr\n");
-            Source::runs(runs.start(), header, refs.clone())
+            Source::runs(runs.start(), Path::new(name), header, refs.clone())
         })
         .collect();
     drop(ix); // several GB for a mammal, and encoding loads the genome again
-    (run(src, names, fa, out, o), placed, total)
+    (run(src, names, to, o), placed, total)
+}
+/// The BAM code of a base in a FASTQ file: one bit for each of A, C, G and T that it may be.
+fn nibble(b: u8) -> u8 {
+    let b = if b == b'.' { b'N' } else { b.to_ascii_uppercase() };
+    LETTERS[1..]
+        .iter()
+        .position(|&x| x == b)
+        .map_or_else(|| panic!("{:?} in a FASTQ file is not a base", b as char), |i| i as u8 + 1)
 }
 /// Both BAM records of pair i.
 fn place(ix: &Index, rf: &Reference, id: &str, mates: [&Batch; 2], i: usize) -> Vec<Vec<u8>> {
-    let code = |b: &Batch| -> Vec<u8> {
-        b.line(i, 1)
-            .iter()
-            .map(|b| match b {
-                b'A' => 0,
-                b'C' => 1,
-                b'G' => 2,
-                b'T' => 3,
-                b'N' => 4,
-                _ => panic!("ambiguous base other than N"),
-            })
-            .collect()
-    };
-    let s = mates.map(code);
+    let read = mates.map(|b| b.line(i, 1).iter().map(|&b| nibble(b)).collect::<Vec<u8>>());
+    let s = [0, 1].map(|k| read[k].iter().map(|&x| CODE[x as usize]).collect::<Vec<u8>>());
     let ql = mates.map(|b| b.line(i, 3));
     let nm = mates[0].line(i, 0)[1..].split(|b| *b == b' ').next().unwrap();
     let nm = nm.strip_suffix(b"/1").unwrap_or(nm);
@@ -324,11 +319,8 @@ fn place(ix: &Index, rf: &Reference, id: &str, mates: [&Batch; 2], i: usize) -> 
                 0
             };
             let rev = fl & 16 != 0;
-            let sq: Vec<u8> = if rev {
-                s[k].iter().rev().map(|&b| NIB[if b < 4 { 3 - b } else { 4 } as usize]).collect()
-            } else {
-                s[k].iter().map(|&b| NIB[b as usize]).collect()
-            };
+            let sq: Vec<u8> =
+                if rev { read[k].iter().rev().map(|&x| complement(x)).collect() } else { read[k].clone() };
             let mut q: Vec<u8> = ql[k].iter().map(|b| b - 33).collect();
             if rev {
                 q.reverse()

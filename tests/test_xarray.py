@@ -195,4 +195,4 @@ def test_unsorted_and_mismatched_input(cohort, tmp_path):
             for r in reads[::-1]:
                 o.write(r)
     with pytest.raises(RuntimeError, match="not sorted"):
-        seqzarr.convert(tmp_path / "x.zarr", cohort["fasta"], [tmp_path / "u.bam"])
+        seqzarr.convert(tmp_path / "x.zarr", cohort["fasta"], [tmp_path / "u.bam"], mode="exact")

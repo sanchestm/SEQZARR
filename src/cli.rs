@@ -1,12 +1,19 @@
 //! The command line. `run` is also what the Python package calls.
-use crate::{bam, convert::*, ingest::ingest, store::*, zarr::*};
+use crate::{
+    append::{append, outside, spare, Input},
+    bam,
+    convert::*,
+    joined::Joined,
+    store::*,
+    zarr::*,
+};
 use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
 /// Defaults: qualities kept only where they can matter, sequencing errors corrected with an undo log, XA and XS dropped, row numbers as names.
 /// --lossless keeps everything but the names; --exact keeps those too.
-fn opts(a: &[String], fa: Option<&str>) -> Opts {
+pub fn opts(a: &[String], genome: &dyn Fn() -> Reference) -> Opts {
     let has = |f: &str| a.iter().any(|x| x == f);
     let text = |k: &str| a.iter().find_map(|x| x.strip_prefix(k)).unwrap_or("").to_string();
     let val = |k: &str, d: usize| a.iter().find_map(|x| x.strip_prefix(k)).map_or(d, |v| v.parse().expect("number"));
@@ -75,7 +82,7 @@ fn opts(a: &[String], fa: Option<&str>) -> Opts {
         Quals::Bins(m)
     } else if let Some(c) = q.strip_prefix("sites:") {
         let (f, below) = c.split_once(",below:").map_or((c, 0), |(f, n)| (f, n.parse().expect("below:N")));
-        Quals::Sites { keep: site_map(Path::new(f), &Reference::fasta(Path::new(fa.expect("REF.fa")))), below }
+        Quals::Sites { keep: site_map(Path::new(f), &genome()), below }
     } else {
         panic!("--qual must be exact, auto, bins:... or sites:FILE")
     };
@@ -116,6 +123,8 @@ pub fn run(a: &[String]) -> i32 {
         "--drop-duplicates",
         "--sort-mb=",
         "--temp=",
+        "--fastq",
+        "--reference=",
         "--min-quality=",
         "--min-mapq=",
         "--mismatches=",
@@ -128,6 +137,7 @@ pub fn run(a: &[String]) -> i32 {
     }
     let need = match pos.first().map_or("", |s| s.as_str()) {
         "convert" => 4,
+        "append" => 3,
         "ingest" => 6,
         "export" => 4,
         "fastq" => 5,
@@ -150,18 +160,46 @@ pub fn run(a: &[String]) -> i32 {
         return 2;
     }
     match pos.first().map(|s| s.as_str()) {
-        Some("convert") => {
-            let o = opts(a, pos.get(2).map(|x| x.as_str()));
-            let b: Vec<PathBuf> = pos[3..].iter().map(|s| s.into()).collect();
-            let mut s = convert(&b, Path::new(pos[2]), Path::new(pos[1]), &o);
+        Some("convert" | "ingest" | "append") => {
+            let new = pos[0] != "append";
+            let (store, rest) = (Path::new(pos[1]), &pos[if new { 3 } else { 2 }..]);
+            let input = if pos[0] == "ingest" || has("--fastq") {
+                assert!(rest.len().is_multiple_of(3), "FASTQ files are given as NAME R1 R2 for every sample");
+                let files = |c: &[&String]| (PathBuf::from(c[1]), PathBuf::from(c[2]));
+                Input::Fastq(rest.chunks(3).map(|c| c[0].clone()).collect(), rest.chunks(3).map(files).collect())
+            } else {
+                Input::Bams(rest.iter().map(|s| s.into()).collect())
+            };
+            let (mut s, placed, total) = if new {
+                let genome = Path::new(pos[2]);
+                spare(input.files().into_iter().chain([genome]), store);
+                let o = opts(a, &|| Reference::fasta(genome));
+                input.store(Target::New { genome, out: store }, &o)
+            } else {
+                let fa = a.iter().find_map(|x| x.strip_prefix("--reference="));
+                let own = ["--temp=", "--sort-mb=", "--shard-mb=", "--read-length="];
+                let like = ["--fastq", "--reference="];
+                let (more, other): (Vec<String>, Vec<String>) =
+                    a.iter().filter(|x| x.starts_with("--")).cloned().partition(|x| own.iter().any(|k| x.starts_with(k)));
+                if let Some(x) = other.iter().find(|x| !like.iter().any(|k| x.starts_with(k))) {
+                    eprintln!("append takes {x} from the store: new samples are stored like the ones that are there");
+                    return 2;
+                }
+                append(store, fa.map(Path::new), &input, &more)
+            };
             s.sort_by_key(|x| std::cmp::Reverse(x.1));
             for (k, n) in &s {
                 println!("{n:>12}  {k}")
             }
+            if total > 0 {
+                println!("{total} reads, {:.2}% placed", 100.0 * placed as f64 / total as f64)
+            }
             println!("{:>12}  TOTAL arrays in {:.1}s", s.iter().map(|x| x.1).sum::<usize>(), t.elapsed().as_secs_f64())
         }
         Some("counts") => {
-            let c = Cohort::open(Path::new(pos[1]), pos.get(3).map(|p| Path::new(p.as_str())));
+            spare([Path::new(pos[1])], Path::new(pos[2]));
+            outside(Path::new(pos[1]), Path::new(pos[2]));
+            let c = Joined::open(Path::new(pos[1]), pos.get(3).map(|p| Path::new(p.as_str())));
             let g = |k: &str, d: u8| a.iter().find_map(|x| x.strip_prefix(k)).map_or(d, |v| v.parse().expect("number"));
             let (s, n) = crate::counts::counts(
                 &c,
@@ -170,10 +208,10 @@ pub fn run(a: &[String]) -> i32 {
                 g("--min-mapq=", 20),
                 has("--reads"),
             );
-            println!("{s} sites x {} samples from {n} observations in {:.2}s", c.ns, t.elapsed().as_secs_f64())
+            println!("{s} sites x {} samples from {n} observations in {:.2}s", c.samples.len(), t.elapsed().as_secs_f64())
         }
         Some("find") => {
-            let c = Cohort::open(Path::new(pos[1]), None);
+            let c = Joined::open(Path::new(pos[1]), None);
             let q: Vec<u8> = pos[2]
                 .bytes()
                 .map(|b| match b | 32 {
@@ -188,11 +226,12 @@ pub fn run(a: &[String]) -> i32 {
             let t = Instant::now();
             let r = crate::counts::find(&c, &q, mm);
             for (p, rev, m, cov, full) in &r {
-                let k = c.rf.start.partition_point(|&x| x <= *p) - 1;
+                let rf = &c.parts[0].rf;
+                let k = rf.start.partition_point(|&x| x <= *p) - 1;
                 println!(
                     "{}:{}\t{}\t{m} mismatches\t{} reads cover it in {} samples\t{} reads match it fully in {} samples",
-                    c.rf.names[k],
-                    p - c.rf.start[k] + 1,
+                    rf.names[k],
+                    p - rf.start[k] + 1,
                     if *rev { '-' } else { '+' },
                     cov.iter().sum::<u32>(),
                     cov.iter().filter(|&&x| x > 0).count(),
@@ -212,44 +251,50 @@ pub fn run(a: &[String]) -> i32 {
                 println!("check reads every byte, so it works on a local copy; chunks from a link are checked as they arrive");
                 return 1;
             }
-            let r = Reader::open(Path::new(pos[1]));
-            let f = r.meta["attributes"]["seqzarr"]["integrity"]["files"].as_object().unwrap();
-            let mut bad = 0;
-            for (p, h) in f {
-                let ok = r.whole(p).is_ok_and(|b| blake3::hash(&b).to_hex().as_str() == h.as_str().unwrap());
-                if !ok {
-                    bad += 1;
-                    println!("DAMAGED OR MISSING {p}")
+            let mut r = Reader::open(Path::new(pos[1]));
+            let mut parts = r.batches();
+            parts.insert(0, r);
+            let (mut n, mut bad) = (0, 0);
+            for r in &parts {
+                let i = &r.meta["attributes"]["seqzarr"]["integrity"];
+                for (p, h) in i["files"].as_object().into_iter().flatten() {
+                    let ok = r.whole(p).is_ok_and(|b| blake3::hash(&b).to_hex().as_str() == h.as_str().unwrap());
+                    n += 1;
+                    if !ok {
+                        bad += 1;
+                        println!("DAMAGED OR MISSING {}{p}", r.inside)
+                    }
                 }
             }
-            println!(
-                "{} files checked, {bad} bad; content {}",
-                f.len(),
-                r.meta["attributes"]["seqzarr"]["integrity"]["content_id"].as_str().unwrap()
-            );
+            let c: Vec<_> =
+                parts.iter().map(|r| r.meta["attributes"]["seqzarr"]["integrity"]["content_id"].as_str().unwrap()).collect();
+            println!("{n} files checked, {bad} bad; content {}", crate::joined::joined_id(&c));
             if bad > 0 {
                 return 1;
             }
         }
         Some("read") => {
-            let c = Cohort::open(Path::new(pos[1]), None);
+            let c = Joined::open(Path::new(pos[1]), None);
             let (id, row) = pos[2].rsplit_once(':').expect("CONTENT_ID:ROW");
-            assert!(id.len() >= 8 && c.content_id().starts_with(id), "this store is {}", c.content_id());
-            let (s, r) = c.read(row.parse().unwrap());
+            // addresses from before an append stay valid
+            let from = c.parts.iter().position(|p| p.content_id().starts_with(id)).map(|i| c.row[i]);
+            let from = from.or(c.content_id().starts_with(id).then_some(0)).filter(|_| id.len() >= 8);
+            let from = from.unwrap_or_else(|| panic!("this store is {}", c.content_id()));
+            let (s, r) = c.read(from + row.parse::<usize>().unwrap());
             let v = bam::view(&r);
             println!(
                 "{}\t{}\t{}:{}\t{}\t{}",
                 c.samples[s],
                 String::from_utf8_lossy(v.name),
-                c.rf.names.get(v.tid as usize).map_or("*", |x| x),
+                c.parts[0].rf.names.get(v.tid as usize).map_or("*", |x| x),
                 v.pos + 1,
                 String::from_utf8_lossy(&cigar_str(&v.cigar)),
-                v.seq.iter().map(|&b| b"=ACMGRSVTWYHKDBN"[b as usize] as char).collect::<String>()
+                v.seq.iter().map(|&b| LETTERS[b as usize] as char).collect::<String>()
             )
         }
         // timings: SAMPLE LO HI = one region, all rats; then one rat, all windows
         Some("bench") => {
-            let c = Cohort::open(Path::new(pos[1]), None);
+            let c = Joined::open(Path::new(pos[1]), None).parts.swap_remove(0);
             let (lo, hi): (usize, usize) = (pos[2].parse().unwrap(), pos[3].parse().unwrap());
             let best = |f: &dyn Fn() -> usize| {
                 let mut b = (f64::MAX, 0);
@@ -296,26 +341,12 @@ pub fn run(a: &[String]) -> i32 {
                 })
             )
         }
-        Some("ingest") => {
-            let o = opts(a, pos.get(2).map(|x| x.as_str()));
-            let mut n = vec![];
-            let mut p = vec![];
-            for c in pos[3..].chunks(3) {
-                n.push(PathBuf::from(c[0]));
-                p.push((PathBuf::from(c[1]), PathBuf::from(c.get(2).expect("NAME R1 R2"))))
-            }
-            let (s, pl, tot) = ingest(&p, &n, Path::new(pos[2]), Path::new(pos[1]), &o);
-            println!(
-                "{:>12}  TOTAL arrays; {tot} reads, {:.2}% placed, {:.1}s",
-                s.iter().map(|x| x.1).sum::<usize>(),
-                100.0 * pl as f64 / tot as f64,
-                t.elapsed().as_secs_f64()
-            )
-        }
         Some("fastq") => {
             use std::io::Write;
-            let c = Cohort::open(Path::new(pos[1]), None);
-            let s = c.samples.iter().position(|x| x == pos[2]).expect("no such sample");
+            assert!(pos[3] != pos[4], "write the two mates to different files");
+            pos[3..5].iter().for_each(|p| outside(Path::new(pos[1]), Path::new(p)));
+            let c = Joined::open(Path::new(pos[1]), None);
+            let s = c.sample_named(pos[2]);
             let b = c.export(s);
             let mut w: Vec<_> =
                 [pos[3], pos[4]].iter().map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap())).collect();
@@ -327,20 +358,13 @@ pub fn run(a: &[String]) -> i32 {
                 }
                 let rev = v.flag & 16 != 0;
                 let mut q: Vec<u8> = v.qual.iter().map(|x| x + 33).collect();
-                let mut sq: Vec<u8> = v.seq.iter().map(|&x| b"=ACMGRSVTWYHKDBN"[x as usize]).collect();
+                let mut sq = v.seq.clone();
                 if rev {
                     q.reverse();
                     sq.reverse();
-                    for x in &mut sq {
-                        *x = match *x {
-                            b'A' => b'T',
-                            b'C' => b'G',
-                            b'G' => b'C',
-                            b'T' => b'A',
-                            y => y,
-                        }
-                    }
+                    sq.iter_mut().for_each(|x| *x = complement(*x))
                 }
+                let sq: Vec<u8> = sq.iter().map(|&x| LETTERS[x as usize]).collect();
                 let t = format!(
                     "@{}\n{}\n+\n{}\n",
                     String::from_utf8_lossy(v.name),
@@ -362,14 +386,14 @@ pub fn run(a: &[String]) -> i32 {
             assert!(m.is_empty(), "{} reads have no mate", m.len())
         }
         Some("export") => {
-            let mut c = Cohort::open(Path::new(pos[1]), pos.get(4).map(|p| Path::new(p.as_str())));
-            c.original = has("--original");
+            outside(Path::new(pos[1]), Path::new(pos[3]));
+            let c = Joined::open(Path::new(pos[1]), pos.get(4).map(|p| Path::new(p.as_str()))).original(has("--original"));
             let all = pos[2] == "all";
             let (s0, s1) = if all {
                 std::fs::create_dir_all(pos[3]).unwrap();
-                (0, c.ns)
+                (0, c.samples.len())
             } else {
-                let s = c.samples.iter().position(|x| x == pos[2]).expect("no such sample");
+                let s = c.sample_named(pos[2]);
                 (s, s + 1)
             };
             let mut w: Vec<bam::Writer> = (s0..s1)
@@ -389,22 +413,17 @@ pub fn run(a: &[String]) -> i32 {
             eprintln!("exported {} sample(s) in {:.2}s", s1 - s0, t.elapsed().as_secs_f64())
         }
         Some("verify") => {
-            let mut c = Cohort::open(Path::new(pos[1]), None);
-            c.original = true;
-            let at: Vec<usize> = pos[2..]
-                .iter()
-                .map(|p| {
-                    c.samples.iter().position(|x| *x == crate::convert::stem(Path::new(p))).expect("no such sample")
-                })
-                .collect();
-            let mut b: Vec<Option<bam::Stream>> = (0..c.ns).map(|_| None).collect();
+            let c = Joined::open(Path::new(pos[1]), None).original(true);
+            let at: Vec<usize> =
+                pos[2..].iter().map(|p| c.sample_named(&crate::convert::stem(Path::new(p)))).collect();
+            let mut b: Vec<Option<bam::Stream>> = (0..c.samples.len()).map(|_| None).collect();
             for (p, &s) in pos[2..].iter().zip(&at) {
                 let x = bam::Stream::open(Path::new(p));
                 assert_eq!(x.header, c.header(s).0);
                 b[s] = Some(x)
             }
             let (mut n, mut bins) = (0, 0);
-            c.each(0, c.ns, |s, r| {
+            c.each(0, c.samples.len(), |s, r| {
                 if let Some(b) = &mut b[s] {
                     for y in r {
                         let mut x = b.record().expect("store has more reads than the BAM");
@@ -434,7 +453,7 @@ pub fn run(a: &[String]) -> i32 {
         }
         // depth of one window for every sample: BAM route and store route give the same matrix
         Some("depth") => {
-            let c = Cohort::open(Path::new(pos[1]), None);
+            let c = Joined::open(Path::new(pos[1]), None).parts.swap_remove(0);
             let w: usize = pos[2].parse().unwrap();
             let t = Instant::now();
             let (a, b) = (c.cell(w, 0).0, c.cell(w, c.ns - 1).1);
@@ -457,6 +476,8 @@ pub fn run(a: &[String]) -> i32 {
         _ => eprintln!(
             "seqzarr convert OUT.zarr REF.fa IN.bam...          many BAMs into one store
 seqzarr ingest  OUT.zarr REF.fa NAME R1 R2 [...]     paired FASTQ into a store, no aligner
+seqzarr append  STORE IN.bam...                      add samples; the ones in the store stay as they are
+seqzarr append  STORE --fastq NAME R1 R2 [...]
 seqzarr export  STORE SAMPLE OUT.bam | STORE all DIR  back to BAM (--original undoes corrections)
 seqzarr fastq   STORE SAMPLE R1.fq R2.fq
 seqzarr counts  STORE OUT.zarr [--reads]             allele counts per site and sample
@@ -471,7 +492,7 @@ use row numbers as read names. --lossless keeps everything but the names; --exac
   --no-correct | --correct=0.8 | --no-undo   --archive (smallest) | --open (stock Zarr codecs)
   --drop-duplicates (convert; leaves out reads marked as duplicates, for good)
   --window=250000  --shard-mb=512  --read-length=N  --ref-external  --consensus
-ingest sorts reads on disk next to the store: --temp=DIR puts them elsewhere, --sort-mb=512 is the memory for sorting"
+append takes these options from the store. ingest, and convert for unsorted BAMs, sort reads on disk next to the store: --temp=DIR puts them elsewhere, --sort-mb=512 is the memory for sorting"
         ),
     }
     0

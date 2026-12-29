@@ -1,4 +1,4 @@
-# Store layout, version 0.3
+# Store layout, version 0.4
 
 A store is a Zarr v3 group. Rows of `reads/` are sorted by genome window, then sample, then position.
 All arrays use regular chunks inside `sharding_indexed` shards, and the root `zarr.json` holds consolidated metadata.
@@ -21,6 +21,7 @@ Empty arrays are absent.
 | `consensus/position`, `base` | patch | Where the cohort's common base differs from the genome |
 | `consensus/variable_position`, `second_base` | site | Where the cohort varies |
 | `branch/allele` | crossing | 0 = common base, 1 = second base, for each site that each aligned read crosses, in read order |
+| `ambiguous/read`, `offset`, `code` | ambiguous base | Bases that stand for several possible ones, other than N: row, offset in the read as aligned, and the BAM code with one bit for each of A, C, G and T that the base may be. In all other arrays they are N |
 | `extra/off`, `base`, with `reads/n_extra` | difference | Every other base that differs from the common base |
 | `lit/base` | base | Soft clips, insertions and reads without a position |
 | `corrections/count` | read | Bases changed by error correction |
@@ -31,12 +32,30 @@ Empty arrays are absent.
 | `mate/*` | exception | Mates that cannot be derived |
 | `dict/cigar_*` | | Each distinct CIGAR once |
 | `reference/base` | genome | Optional embedded genome, 0–4 = A C G T N |
+| `batches/NAME/*` | | All of the above once more, for samples that were appended |
 | `models/*` | | Trained quality model |
 
 The open profile uses only stock codecs (`bytes`, `zstd`, `crc32c`). It stores `reads/pos`, `flag`, `mate_fwd`, `n_sub` and
 `sub/*` directly instead of `fragments/`, `singles/`, `order/`, `branch/` and `extra/`. Stores without a cohort pass
 (lossless and exact) also use `sub/*`. The fast and archive profiles use the codecs `seqzarr.packfast`, `seqzarr.qualfast`,
 `seqzarr.pack` and `seqzarr.qual`, defined by `src/rans.rs` and `src/codec.rs`.
+
+Genome offsets in `consensus/` are uint32, and uint64 for a genome of more than 2³² bases.
+
+## Appended samples
+
+`attributes.seqzarr.batches` lists the folders of appended samples, oldest first, such as `batches/0001-5f3a9c01`. The number
+counts up, and the rest is a hash of the files. Each folder is a group with the same arrays and attributes as the root, and with
+its own index, dictionaries, quality model and hashes. Nothing outside it changes, except the root `zarr.json`, which is replaced
+last and in one step. A folder in `batches/` that is not listed is left from an append that did not finish.
+
+- Rows and samples of a batch follow those of the batches before it, the root coming first. Window, contigs and genome are those
+  of the root: `reference` is `"store"` in a batch.
+- `consensus/` in a batch lists only what is new. The common and second bases of all earlier batches hold as well, and
+  `branch/allele` counts the sites of both. Batches never list the same position twice.
+- The content ID of the whole store is the BLAKE3 hash of the content IDs of its parts, written one after another as hex text.
+  Without batches it is that of the root.
+- `attributes.seqzarr.asked` holds the options of the conversion, which later batches follow.
 
 ## Text tags
 
@@ -73,10 +92,11 @@ leading folder. Zip64 is supported.
 ## Saved selections
 
 `attributes.seqzarr.selection` marks a store that holds part of another one. Arrays keep their full shape and row numbers; chunks
-outside the selection are absent, which Zarr reads as the fill value. `selection/rows` lists the selected rows as start, end pairs,
+outside the selection are absent, which Zarr reads as the fill value. Batches stay batches, and the root lists the files of all. `selection/rows` lists the selected rows as start, end pairs,
 and `selection/windows` the genome windows for which the index is present. `content_id` is that of the original store.
 
-Readers refuse stores of a later version than they know. SeqZarr up to 0.5.0 does not check.
+Readers refuse stores of a later version than they know. SeqZarr up to 0.5.0 does not check. Stores say version 0.4 only when they
+have batches, ambiguous bases or a genome of more than 2³² bases. All others say 0.3, which SeqZarr 0.6 reads too.
 
 `attributes.seqzarr.dropped_duplicates` counts the reads left out of each sample by `--drop-duplicates`; null when not asked for.
 

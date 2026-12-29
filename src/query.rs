@@ -28,6 +28,10 @@ impl Cohort {
         let last = if y >= self.n_reads() { self.nw * self.ns } else { self.ptr.edge(y) };
         (first, last - 1)
     }
+    /// Length of the longest read.
+    pub fn cycles(&self) -> usize {
+        self.z.arr("reads/qual")["shape"][1].as_u64().unwrap() as usize
+    }
     pub fn n_reads(&self) -> usize {
         self.z.rows("reads/mapq")
     }
@@ -147,16 +151,19 @@ impl Cohort {
         }
         o
     }
-    /// Reads per sample that show the common and the second base at variable sites s0..s1: two [site, sample] tables.
+    /// Reads per sample that show the common and the second base at the given positions: two [site, sample] tables.
     /// Uses good bases only, and a fragment counts once per site.
-    pub fn alleles(&self, s0: usize, s1: usize, samples: &[usize], min_q: u8, min_mapq: u8) -> (Vec<u16>, Vec<u16>) {
+    pub fn tally(
+        &self,
+        sites: &[usize],
+        common: &[u8],
+        second: &[u8],
+        samples: &[usize],
+        min_q: u8,
+        min_mapq: u8,
+    ) -> (Vec<u16>, Vec<u16>) {
         let n = samples.len();
-        let mut o = (vec![0u16; (s1 - s0) * n], vec![0u16; (s1 - s0) * n]);
-        if s0 == s1 || n == 0 {
-            return o;
-        }
-        let sites = self.z.u32s("consensus/variable_position", s0, s1);
-        let second = self.z.read("consensus/second_base", s0, s1);
+        let mut o = (vec![0u16; sites.len() * n], vec![0u16; sites.len() * n]);
         let mut column = vec![usize::MAX; self.ns];
         for (i, &s) in samples.iter().enumerate() {
             column[s] = i
@@ -165,20 +172,20 @@ impl Cohort {
         let mut windows = vec![];
         for t in 0..self.rf.names.len() {
             let (a, b) = (self.rf.start[t], self.rf.start[t + 1]);
-            let (i, j) = (sites.partition_point(|&p| (p as usize) < a), sites.partition_point(|&p| (p as usize) < b));
+            let (i, j) = (sites.partition_point(|&p| p < a), sites.partition_point(|&p| p < b));
             if i < j {
-                let from = (sites[i] as usize - a).saturating_sub(span) / self.window;
-                windows.extend((from..=(sites[j - 1] as usize - a) / self.window).map(|w| self.win0[t] + w))
+                let from = (sites[i] - a).saturating_sub(span) / self.window;
+                windows.extend((from..=(sites[j - 1] - a) / self.window).map(|w| self.win0[t] + w))
             }
         }
         let runs = runs(samples);
         let jobs: Vec<(usize, (usize, usize))> =
             windows.iter().flat_map(|&w| runs.iter().map(move |&r| (w, r))).collect();
         let seen: Vec<_> =
-            jobs.into_par_iter().map(|(w, (a, b))| self.at_sites(w, a, b, &sites, min_q, min_mapq)).collect();
+            jobs.into_par_iter().map(|(w, (a, b))| self.at_sites(w, a, b, sites, min_q, min_mapq)).collect();
         for (k, s, base, _, _) in seen.into_iter().flatten() {
             let at = k as usize * n + column[s as usize];
-            if base == self.rf.common(sites[k as usize] as usize) {
+            if base == common[k as usize] {
                 o.0[at] = o.0[at].saturating_add(1)
             } else if base == second[k as usize] {
                 o.1[at] = o.1[at].saturating_add(1)
