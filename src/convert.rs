@@ -5,6 +5,7 @@ use crate::{
     codec::*,
     ingest::{key, Runs, Temp},
     joined::Joined,
+    names::*,
     rans::{pack_fast, Fast},
     store::*,
     texts::*,
@@ -643,6 +644,7 @@ const HOT: [&str; H] = [
 #[derive(Default)]
 struct Cell {
     links: Vec<(Vec<u8>, u32)>,
+    names: Taken,
     cig: Dict<Vec<u32>, u32>,
     set: Dict<Vec<u8>, u16>,
     pre: Dict<Vec<u8>, u16>,
@@ -670,6 +672,8 @@ impl Cell {
         dist: i64,
         by_fragment: bool,
         old: &HashMap<Vec<u8>, u64>,
+        taken: bool,
+        primers: bool,
     ) -> Cell {
         let mut sq: Vec<u8> = vec![];
         let mut sig: Vec<u8> = vec![];
@@ -922,12 +926,13 @@ impl Cell {
                     }
                 }
                 e.nt += 1;
-                let parts = name_parts(v.name);
+                let parts = parts(v.name);
                 let rg = if o.drop_tags.iter().any(|d| d == "RG") { None } else { group(v.tags) };
-                source[i] = from.number(parts.map(|p| (p.0, p.1)), rg);
+                source[i] = from.number(parts.as_ref().map(|p| (p.run, p.lane)), rg);
                 h[46].extend(source[i].to_le_bytes());
+                let rest = parts.as_ref().map_or(v.name, |p| p.rest);
                 let (pi, lane, tile, x, y) = match parts {
-                    Some((q, lane, tile, x, y)) => (
+                    Some(Parts { run: q, lane, tile, x, y, .. }) => (
                         match e.pre.0.get(q) {
                             Some(&z) => z,
                             None => {
@@ -948,9 +953,12 @@ impl Cell {
                 h[17].extend(pi.to_le_bytes());
                 h[18].push(lane);
                 if o.names {
-                    if pi == u16::MAX {
-                        raw = v.name.len() as u16;
-                        h[23].extend(v.name)
+                    raw = rest.len() as u16;
+                    h[23].extend(rest);
+                    if taken {
+                        let near = |v: &View| before(rf, v.tid, v.pos, &v.cigar, v.flag);
+                        let mate = if primers && mate[i] > 0 { near(&vs[i + mate[i] as usize]) } else { 0 };
+                        e.names.add(rest, if primers { both(near(v), v.flag, mate) } else { [0; 2] })
                     }
                     h[22].extend(raw.to_le_bytes());
                     h[19].extend(tile.to_le_bytes());
@@ -1365,6 +1373,10 @@ pub fn run(mut src: Vec<Source>, names: &[String], to: Target, o: &Opts) -> Vec<
             if *k == "templates/source" {
                 a.hashed = false
             }
+            // stored in a smaller form by `Names`
+            if matches!(k.strip_prefix("templates/"), Some("tile" | "x" | "y" | "name_len" | "name_bytes")) {
+                a.stored = !coded
+            }
             if matches!(g, "fragments" | "singles" | "order") {
                 a.stored = frags;
                 a.hashed = false
@@ -1404,6 +1416,12 @@ pub fn run(mut src: Vec<Source>, names: &[String], to: Target, o: &Opts) -> Vec<
     let use_groups = !o.drop_tags.iter().any(|d| d == "RG");
     let mut sources: Vec<Sources> =
         src.iter().map(|s| Sources::new(s.q.iter().map(|r| view(r)).map(|v| (v.name, v.tags)), use_groups)).collect();
+    let mut called = (o.names && coded).then(|| {
+        let first: Vec<Vec<View>> = src.iter().map(|s| s.q.iter().map(|r| view(r)).collect()).collect();
+        Names::new(&rf, &first)
+    });
+    let primers = called.as_ref().is_some_and(|n| n.like.iter().any(|&x| x > 0));
+    let mut ends = false; // a name of the open profile has a run and more than the usual fields
     let mut read_ptr = vec![0u64];
     let mut cellp: [Vec<u64>; 3] = [vec![0], vec![0], vec![0]];
     let mut cellt = [0u64; 3];
@@ -1510,6 +1528,8 @@ pub fn run(mut src: Vec<Source>, names: &[String], to: Target, o: &Opts) -> Vec<
                     dist,
                     frags,
                     &links[s],
+                    called.is_some(),
+                    primers,
                 )
             })
             .collect(); // each rat's records are freed on the thread that used them
@@ -1583,7 +1603,7 @@ pub fn run(mut src: Vec<Source>, names: &[String], to: Target, o: &Opts) -> Vec<
         }
         let n = nread as usize - before;
         clock.lap("merge dictionaries (serial)");
-        let hot: Vec<Vec<u8>> = (0..H)
+        let mut hot: Vec<Vec<u8>> = (0..H)
             .into_par_iter()
             .map(|h| {
                 let mut o = Vec::with_capacity(cells.iter().map(|c| c.hot[h].len()).sum());
@@ -1625,6 +1645,21 @@ pub fn run(mut src: Vec<Source>, names: &[String], to: Target, o: &Opts) -> Vec<
             })
             .collect();
         clock.lap("join columns");
+        if let Some(names) = &mut called {
+            let samples: Vec<_> = cells.iter().enumerate().map(|(s, c)| (first + s, &c.names)).collect();
+            let h = |n: &str| &hot[ix(n)][..];
+            let (run, tile, x, y) = (h("templates/run_id"), h("templates/tile"), h("templates/x"), h("templates/y"));
+            let (len, text) = (h("templates/name_len"), h("templates/name_bytes"));
+            let kept = names.push(&st, &Window { run, runs: &pdict.1, tile, x, y, len, text, samples: &samples });
+            // where the text of a read starts depends on what is still kept as text
+            let mut kept = kept.into_iter();
+            hot[ix("#name")] =
+                h("#tmpl").iter().flat_map(|&t| if t > 0 { kept.next().unwrap() } else { 0 }.to_le_bytes()).collect();
+            clock.lap("names")
+        } else if o.names {
+            let (run, len) = (&hot[ix("templates/run_id")], &hot[ix("templates/name_len")]);
+            ends |= run.chunks_exact(2).zip(len.chunks_exact(2)).any(|(r, n)| r != [255, 255] && n != [0, 0])
+        }
         edges.par_iter_mut().for_each(|(name, h, e)| {
             let d = &hot[*h];
             match *name {
@@ -1854,6 +1889,12 @@ pub fn run(mut src: Vec<Source>, names: &[String], to: Target, o: &Opts) -> Vec<
     for t in texts {
         sizes.extend(t.close(&mut st))
     }
+    let coded_names = called.is_some();
+    let about_names = called.map_or(Value::Null, |n| {
+        let (s, v) = n.close(&mut st, &pdict.1);
+        sizes.extend(s);
+        v
+    });
     put!(
         "index/read_ptr",
         "uint64",
@@ -2076,12 +2117,18 @@ pub fn run(mut src: Vec<Source>, names: &[String], to: Target, o: &Opts) -> Vec<
         }
     }
     let text = |v: &Vec<Vec<u8>>| v.iter().map(|x| String::from_utf8_lossy(x).to_string()).collect::<Vec<_>>();
-    let version = if big || st.root.join("ambiguous").is_dir() { NEWEST } else { VERSION };
+    let version = if coded_names || ends {
+        NEWEST
+    } else if big || st.root.join("ambiguous").is_dir() {
+        BATCHES
+    } else {
+        VERSION
+    };
     let ask =
         json!({"quality_policy":o.policy_text,"correct":o.correct,"consensus":o.consensus,"by_depth":o.auto_fallback});
     st.finish(json!({"seqzarr":{"version":version,"asked":ask,"layout":"short","read_length":fixed_len,"reads_per_chunk":RC,"window":o.window,"pair_distance":dist,"base_differences":if graph {"branches"} else {"list"},"placement":if frags {"fragments"} else if coded {"pair_codes"} else {"plain"},"contigs":contigs,"genome":o.genome,"reference":if known.is_some() {"store"} else if o.embed_ref {"embedded"} else {"external"},
         "samples":names,"headers":src.iter().map(|b| b.header.clone()).collect::<Vec<_>>(),"rg_ids":rgs.iter().map(|r| String::from_utf8_lossy(r).trim_end_matches('\0').to_string()).collect::<Vec<_>>(),"tag_sets":text(&sdict.1),"quality_policy":policy_text,"usual_quality":if auto || matches!(asked, Quals::Sites { .. }) { json!(usual) } else { Value::Null },
-        "base_correction":correct.map(|p| json!({"min_probability":p,"undo_log":o.undo_log,"measured_error_rate":fix.err[..42].iter().map(|x| (x * 1e6).round() / 1e6).collect::<Vec<_>>()})),"dropped_tags":o.drop_tags,"dropped_duplicates":if o.drop_duplicates { json!(src.iter().map(|s| s.skipped).collect::<Vec<_>>()) } else { Value::Null },"read_names":if o.names {"exact"} else {"row"},
+        "base_correction":correct.map(|p| json!({"min_probability":p,"undo_log":o.undo_log,"measured_error_rate":fix.err[..42].iter().map(|x| (x * 1e6).round() / 1e6).collect::<Vec<_>>()})),"dropped_tags":o.drop_tags,"dropped_duplicates":if o.drop_duplicates { json!(src.iter().map(|s| s.skipped).collect::<Vec<_>>()) } else { Value::Null },"read_names":if o.names {"exact"} else {"row"},"names":about_names,
         "runs":text(&pdict.1).iter().map(|t| { let f: Vec<&str> = t.split(':').collect(); json!({"instrument":f[0],"run":f.get(1),"flowcell":f.get(2)}) }).collect::<Vec<_>>(),
         "name_prefixes":text(&pdict.1)}}));
     clock.lap("finish: tables, genome, metadata");

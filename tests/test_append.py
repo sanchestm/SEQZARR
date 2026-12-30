@@ -46,7 +46,7 @@ def test_exact_records_and_untouched_files(cohort, tmp_path, profile):
     seqzarr.check(store)
     now = files(store)
     assert all(now[k] == v for k, v in old.items() if k != "zarr.json")
-    assert info(store)["version"] == "0.4" and len(info(store)["batches"]) == 2
+    assert info(store)["version"] == ("0.4" if profile == "open" else "0.5") and len(info(store)["batches"]) == 2
     ds = seqzarr.open(store)
     assert ds.seqzarr.samples == [b.stem for b in bams] and ds.seqzarr.info()["batches"] == 3
     # what was opened before still works, and its rows are the first rows now

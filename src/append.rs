@@ -178,7 +178,9 @@ const PART: &str = "part-";
 fn list(root: &Path, before: &[u8], name: &str, batch: Value) -> std::io::Result<()> {
     let mut m: Value = serde_json::from_slice(before)?;
     let a = &mut m["attributes"]["seqzarr"];
-    a["version"] = json!(NEWEST);
+    // the versions so far all compare like text
+    let of = |v: &Value| v["version"].as_str().unwrap_or("").to_string();
+    a["version"] = json!([of(a), of(&batch["attributes"]["seqzarr"]), BATCHES.into()].into_iter().max());
     match a["batches"].as_array_mut() {
         Some(b) => b.push(json!(name)),
         None => a["batches"] = json!([name]),

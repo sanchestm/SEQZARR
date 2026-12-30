@@ -1,4 +1,4 @@
-# Store layout, version 0.4
+# Store layout, version 0.5
 
 A store is a Zarr v3 group. Rows of `reads/` are sorted by genome window, then sample, then position.
 All arrays use regular chunks inside `sharding_indexed` shards, and the root `zarr.json` holds consolidated metadata.
@@ -27,7 +27,7 @@ Empty arrays are absent.
 | `corrections/count` | read | Bases changed by error correction |
 | `corrections/off`, `base`, `qual` | correction | Undo log |
 | `templates/source` | fragment | Number in the sample's list in `headers/sources`: run, lane and read group in one. 0 is the commonest; absent when all are 0 |
-| `templates/*` (others) | fragment | Tile and x/y, only when names are kept; run and lane in the open profile |
+| `templates/*` (others) | fragment | Read names, only when they are kept, as described below; run and lane in the open profile |
 | `tags/*` | ragged | One column per BAM tag, only where it cannot be recomputed; text tags as described below |
 | `mate/*` | exception | Mates that cannot be derived |
 | `dict/cigar_*` | | Each distinct CIGAR once |
@@ -56,6 +56,54 @@ last and in one step. A folder in `batches/` that is not listed is left from an 
 - The content ID of the whole store is the BLAKE3 hash of the content IDs of its parts, written one after another as hex text.
   Without batches it is that of the root.
 - `attributes.seqzarr.asked` holds the options of the conversion, which later batches follow.
+
+## Read names
+
+A name that starts like those of Illumina, `RUN:LANE:TILE:X:Y` with a run of three fields, is this start and a rest, which can be empty.
+Tile is at most 65,535, and x and y are below 10⁹; all three are plain numbers without leading zeros. Any other name is all rest,
+and has run number 65535 in `headers/sources`.
+
+The open profile has `templates/tile`, `x`, `y`, and the rest as text in `name_len` and `name_bytes`. The fast and archive profiles
+have these columns since version 0.5. All-zero chunks are absent, and so are columns that nothing uses.
+
+| Path | Content |
+| --- | --- |
+| `templates/tile` | Last two digits of the tile in the low byte, the digits before in the high byte. A low byte of 100 or more stands for tile 25600 + 156 × high + low - 100 |
+| `templates/x`, `y` | Steps on the grid of the run, see below, or x and y |
+| `templates/shape` | Entry in `dict/name_shape`, 65535 = the rest is kept as text |
+| `templates/name_len`, `name_bytes` | Length and characters of what is kept as text |
+| `templates/number_0`, `number_1`, ... | First, second, ... number in the rest |
+| `templates/bases_0`, `bases_1`, ... | Bases in the rest, 16 per value |
+| `dict/name_shape` | Distinct shapes, each ended by a zero byte |
+| `dict/grid` | Values of x and y at the steps of all grids |
+
+**Shapes.** A shape is the rest with its values replaced by marks. All characters above 32 stand for themselves.
+
+| Mark | Followed by | Stands for |
+| --- | --- | --- |
+| 1 | | A number |
+| 2 | its width | A number with leading zeros |
+| 3 | how many bases, the count of N plus 1, place plus 1 of each N | 4 to 32 bases |
+| 4 | | A UUID in lower case, from four numbers |
+
+Bases take two bits each, A C G T = 0 to 3, the last base lowest and 0 for N. A piece of more than 16 bases takes two values,
+the low 32 bits first.
+
+`attributes.seqzarr.names` tells how to get from the stored values to those of the name:
+
+- `usual` lists for each sample a shape, numbers and pieces of bases. The usual shape and shape 0 are swapped. Stored numbers and
+  bases are combined with the usual ones by exclusive or.
+- `bases_like` says for each piece of bases what else it is combined with by exclusive or: 0 = nothing, 1 = the 32 bases of the
+  genome just before read 1, 2 = those before read 2. They are in the direction of the read, the nearest one lowest, with 0 for N and
+  beyond the ends of a contig. Soft clips count as part of the read. The value is 0 for a read without a
+  position, and for a mate that is not in the same window.
+- `grid_of_run` gives the grid of each run, or null when x and y are stored as they are.
+- `grids` has for each grid `steps`, where its x values start, where its y values start and where they end in `dict/grid`. With
+  `hexagonal` 0 or 1, the steps of x and y always add up to an even or odd number, and `templates/y` holds half the step of y. A fragment
+  that is not on the grid has 65,536 added to both x and y.
+
+The content ID covers tile, x, y and the rest as text, not these columns. Stores before version 0.5 have the parts as in the open
+profile, with a name that has more fields after y all in `name_bytes`.
 
 ## Text tags
 
@@ -121,8 +169,9 @@ leading folder. Zip64 is supported.
 outside the selection are absent, which Zarr reads as the fill value. Batches stay batches, and the root lists the files of all. `selection/rows` lists the selected rows as start, end pairs,
 and `selection/windows` the genome windows for which the index is present. `content_id` is that of the original store.
 
-Readers refuse stores of a later version than they know. SeqZarr up to 0.5.0 does not check. Stores say version 0.4 only when they
-have batches, ambiguous bases or a genome of more than 2³² bases. All others say 0.3, which SeqZarr 0.6 reads too.
+Readers refuse stores of a later version than they know. SeqZarr up to 0.5.0 does not check. Stores say version 0.5 only when they
+have names as columns, which SeqZarr 0.10 introduced, and 0.4 only when they have batches, ambiguous bases or a genome of more than
+2³² bases. All others say 0.3, which SeqZarr 0.6 reads too.
 
 `attributes.seqzarr.dropped_duplicates` counts the reads left out of each sample by `--drop-duplicates`; null when not asked for.
 

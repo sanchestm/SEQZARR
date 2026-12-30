@@ -13,6 +13,7 @@ pub mod genomes;
 pub mod ingest;
 pub mod joined;
 pub mod map;
+mod names;
 pub mod proteins;
 #[cfg(feature = "python")]
 mod py;

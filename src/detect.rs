@@ -11,8 +11,8 @@ fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 fn scheme(n: &str) -> &'static str {
-    let f: Vec<&str> = n.split(':').collect();
-    if f.len() == 7 && f[3..].iter().all(|x| digits(x)) {
+    // more fields may follow, such as a barcode or UMI
+    if crate::names::parts(n.as_bytes()).is_some() {
         "illumina"
     } else if n.len() == 36 && n.as_bytes()[8] == b'-' && n.as_bytes()[13] == b'-' {
         "nanopore_uuid"
@@ -94,6 +94,7 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(scheme("A00111:245:HGKNTDMXX:1:1101:3206:1000"), "illumina");
+        assert_eq!(scheme("A00953:161:HLGVKDSXY:3:1101:6442:14779:CAAGCTTG:TTTGTGTACCCT-ACAGTTAG"), "illumina");
         assert_eq!(scheme("SRR6357070.25017281"), "sra_serial");
         assert_eq!(scheme("5e9eb7c7-33f1-4113-8796-acdbbb5e630c"), "nanopore_uuid");
         assert_eq!(scheme("m64014_190506_005857/85/46658_49177"), "pacbio_zmw");

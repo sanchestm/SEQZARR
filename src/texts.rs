@@ -1,6 +1,11 @@
 //! Text tags such as RG, PG and XA. A value that repeats is stored once and referred to by number, XA is split into
 //! columns, and any other value is kept as text.
-use crate::{convert::Edge, store::*, zarr::*};
+use crate::{
+    convert::Edge,
+    names::{number, parts},
+    store::*,
+    zarr::*,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -40,11 +45,6 @@ struct Hits {
     at: Edge,
 }
 type Hit = (u32, u32, Vec<u8>, u16);
-/// Digits without a sign or leading zeros, so that writing the number again gives the same text.
-fn number(s: &[u8]) -> Option<u32> {
-    let plain = !s.is_empty() && s.iter().all(|c| c.is_ascii_digit()) && (s.len() == 1 || s[0] != b'0');
-    std::str::from_utf8(s).ok().filter(|_| plain)?.parse().ok()
-}
 fn hits(v: &[u8], contigs: &HashMap<Vec<u8>, u32>) -> Option<Vec<Hit>> {
     let v = v.strip_suffix(b";\0")?;
     if v.contains(&0) {
@@ -425,14 +425,6 @@ impl Cohort {
     }
 }
 
-/// Run (the first three fields of a read name), lane, tile, x and y. None when a name is not of that form.
-pub(crate) fn name_parts(name: &[u8]) -> Option<(&[u8], u8, u16, u32, u32)> {
-    let mut f = name.rsplitn(5, |&b| b == b':');
-    let mut n = || number(f.next()?).filter(|&x| x < 1_000_000_000);
-    let (y, x, tile, lane) = (n(), n(), n(), n());
-    let run = f.next().filter(|q| q.iter().filter(|&&c| c == b':').count() == 2)?;
-    Some((run, u8::try_from(lane?).ok()?, u16::try_from(tile?).ok()?, x?, y?))
-}
 /// Where the reads of one sample come from: each combination of run, lane and read group once, and a number per fragment.
 /// Number 0 is the commonest at the start of the file, so a sample from a single lane has only zeros.
 #[derive(Default)]
@@ -448,7 +440,7 @@ impl Sources {
         let (mut all, mut n) = (Sources::default(), vec![]);
         for (name, tags) in first {
             let rg = if use_groups { group(tags) } else { None };
-            let k = all.number(name_parts(name).map(|x| (x.0, x.1)), rg) as usize;
+            let k = all.number(parts(name).map(|x| (x.run, x.lane)), rg) as usize;
             n.resize(n.len().max(k + 1), 0usize);
             n[k] += 1
         }

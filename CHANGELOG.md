@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.10.0
+
+- Exact stores keep read names in much less space. A name is taken apart into columns: run and lane, tile, x and y as steps on the
+  grid of the flow cell, and the numbers and bases that follow. This covers names from Illumina, MGI and Nanopore machines
+  and from SRA, with barcodes and UMIs in any of the usual places. Names without a pattern are kept as text. For three low-pass
+  rats, names went from 21 to 7 bytes per fragment, and the exact store from 169 to 127 MB.
+- Bases of random primers in the names, as Riptide libraries have them, are compared with the genome next to the read, and what is
+  the same in most names of a sample, such as its barcode, is stored once.
+- Default and lossless stores keep run and lane when names have more fields after x and y, such as a UMI. Before, they
+  silently kept neither. Convert the BAMs again to get them.
+- Export of whole samples is faster: 17 s instead of 24 s for the three rats. Conversion takes as long as before.
+- `detect` recognises Illumina names with more fields.
+- Store version 0.5 for exact stores in the fast and archive profiles. SeqZarr 0.9 and earlier refuse them with a message. Default,
+  lossless and open stores stay at the version they had. All older stores can be read and appended to; appending to an older exact
+  store makes it version 0.5. The content ID is the same as that of 0.9 unless names have more fields.
+
 ## 0.9.0
 
 - `ingest` clips read ends that do not fit the genome, such as adapters, and keeps the clipped bases. In a test with real

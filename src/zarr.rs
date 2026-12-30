@@ -3,8 +3,13 @@ use crate::{codec::*, rans::*, remote::*};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::{
+    collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Mutex, OnceLock,
+    },
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -455,6 +460,40 @@ impl Arr {
     }
 }
 
+/// Chunks that were decoded last, of all open stores. At low coverage a window or a sample needs a small part of a chunk, and
+/// going through a store would decode each chunk many times.
+#[derive(Default)]
+struct Recent {
+    chunks: HashMap<Key, (std::sync::Arc<OnceLock<Vec<u8>>>, usize)>,
+    order: VecDeque<Key>,
+    bytes: usize,
+}
+/// Reader, array and chunk.
+type Key = (u64, String, usize);
+static RECENT: std::sync::LazyLock<Mutex<Recent>> = std::sync::LazyLock::new(Default::default);
+impl Recent {
+    const MOST: usize = 64 << 20;
+    fn find(k: &Key) -> Option<std::sync::Arc<OnceLock<Vec<u8>>>> {
+        RECENT.lock().unwrap().chunks.get(k).map(|x| x.0.clone())
+    }
+    /// The place for a chunk of this many bytes. The first thread that needs it fills it, and others wait for that.
+    fn slot(k: Key, bytes: usize) -> std::sync::Arc<OnceLock<Vec<u8>>> {
+        let mut r = RECENT.lock().unwrap();
+        if let Some(x) = r.chunks.get(&k) {
+            return x.0.clone();
+        }
+        let x = std::sync::Arc::new(OnceLock::new());
+        r.chunks.insert(k.clone(), (x.clone(), bytes));
+        r.order.push_back(k);
+        r.bytes += bytes;
+        while r.bytes > Self::MOST && r.order.len() > 1 {
+            let old = r.order.pop_front().unwrap();
+            r.bytes -= r.chunks.remove(&old).unwrap().1
+        }
+        x
+    }
+}
+
 /// Read-only handle. One JSON read opens the whole store.
 type Shards = std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<(fs::File, Vec<u8>)>>>;
 pub struct Reader {
@@ -470,12 +509,16 @@ pub struct Reader {
     pub prior: Option<QualPrior>,
     pub fast: Option<Fast>,
     partial: bool,
+    /// Tells the readers of this process apart, for the chunks they share a cache with.
+    serial: u64,
 }
 /// Version of the store layout that is written, see docs/FORMAT.md. It must change with anything that older readers would
 /// misread, because they refuse stores of a later version.
 pub const VERSION: &str = "0.3";
 /// Version of a store that has batches, ambiguous bases or a genome of more than 4.29 Gb. Older readers would misread it.
-pub const NEWEST: &str = "0.4";
+pub const BATCHES: &str = "0.4";
+/// Version of a store that keeps read names in columns, or names with more than the usual fields.
+pub const NEWEST: &str = "0.5";
 /// Folders of the appended batches, oldest first.
 fn batches(meta: &Value) -> Vec<String> {
     let b = meta["attributes"]["seqzarr"]["batches"].as_array().into_iter().flatten();
@@ -532,8 +575,11 @@ impl Reader {
         Self::ready(id, root.into(), String::new(), far, meta)
     }
     fn ready(id: String, root: PathBuf, inside: String, far: Option<std::sync::Arc<Chunks>>, meta: Value) -> Self {
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let serial = OPENED.fetch_add(1, Relaxed);
         let partial = meta["attributes"]["seqzarr"]["selection"].is_object();
-        let mut r = Reader { id, cache: Default::default(), root, inside, far, meta, prior: None, fast: None, partial };
+        let mut r =
+            Reader { id, cache: Default::default(), root, inside, far, meta, prior: None, fast: None, partial, serial };
         r.warm(&[("models/qual_prior", 0, usize::MAX), ("models/qual_fast", 0, usize::MAX)]);
         if r.has("models/qual_prior") {
             r.prior = Some(QualPrior::from_bytes(&r.all("models/qual_prior")))
@@ -683,29 +729,37 @@ impl Reader {
         let rb = w * l;
         let cname = m["codecs"][0]["configuration"]["codecs"][0]["name"].as_str().unwrap();
         let missing = || -> ! { panic!("{p}: these reads are not part of this saved selection") };
-        let dec = |c: usize, buf: &[u8]| {
+        let plain = |c: usize, buf: &[u8]| {
             if buf.is_empty() {
                 missing()
             }
             let k = buf.len() - 4;
             assert_eq!(crc32c::crc32c(&buf[..k]).to_le_bytes(), buf[k..], "damaged chunk {c} in {p}");
             let buf = &buf[..k];
-            let d = match cname {
+            match cname {
                 "seqzarr.packfast" => unpack_fast(buf, w, chunk * rb),
                 "seqzarr.qualfast" => self.fast.as_ref().unwrap().decode(buf, l, chunk),
                 "seqzarr.pack" => pack_decode(buf, w, chunk * rb),
                 "seqzarr.qual" => qual_decode(buf, l, chunk, self.prior.as_ref()),
                 _ => zstd::bulk::decompress(buf, chunk * rb).unwrap(),
-            };
-            let lo = a.max(c * chunk) - c * chunk;
-            let hi = b.min((c + 1) * chunk) - c * chunk;
-            if lo == 0 && hi * rb == d.len() {
-                d
-            } else {
-                d[lo * rb..hi * rb].to_vec()
             }
         };
+        let dec = |c: usize, buf: &[u8]| {
+            let lo = a.max(c * chunk) - c * chunk;
+            let hi = b.min((c + 1) * chunk) - c * chunk;
+            if lo == 0 && hi == chunk {
+                return plain(c, buf);
+            }
+            // the rest of the chunk is likely to be asked for next
+            let d = Recent::slot((self.serial, p.to_string(), c), chunk * rb);
+            d.get_or_init(|| plain(c, buf))[lo * rb..hi * rb].to_vec()
+        };
         let (first, last) = (a / chunk, (b - 1) / chunk);
+        if first == last {
+            if let Some(d) = Recent::find(&(self.serial, p.to_string(), first)).as_ref().and_then(|d| d.get()) {
+                return d[(a - first * chunk) * rb..(b - first * chunk) * rb].to_vec();
+            }
+        }
         if let Some(far) = &self.far {
             let raw = self.fetch(far, p, &(first..=last).collect::<Vec<_>>());
             let one = |(i, x): (usize, &std::sync::Arc<Vec<u8>>)| dec(first + i, x);

@@ -287,6 +287,22 @@ Reads marked as duplicates by samtools or Picard are kept, mark included. `drop_
 out for good, which made stores of 36× human genomes with 8-11% duplicates 11-14% smaller. **Do not use it for ddGBS, other
 restriction-enzyme libraries or amplicons:** many of their reads share both ends without being copies, and get marked anyway.
 
+Exact stores keep names of any kind. Those with a pattern take little space, because their numbers and bases are stored as such:
+
+| Bytes per pair, 3 human samples with 1.04 million pairs and names changed to each pattern | 0.9 | 0.10 |
+| --- | --- | --- |
+| `A00296:37:HFHHWDSXX:2:2529:1362:27430` | 5.6 | 4.5 |
+| `...:27430:AGATGCGC+CTTGAAGA` | 19.7 | 8.5 |
+| `...:27430:AAGGTGCT+TGCGAGGT:GTTCATTC`, the first two being the barcode | 17.0 | 6.6 |
+| `...:27430_CCGGGATTTTTG` | 17.4 | 7.5 |
+| `SRR06985.52569189` | 5.1 | 3.3 |
+| `V350012345L2C004R0321682150` | 7.7 | 4.2 |
+| `HWUSI-EAS100R:2:2529:1362:27430#0` | 9.8 | 5.4 |
+
+Bases that random primers left in the names, as in Riptide libraries, mostly equal the genome next to the read. This makes them smaller
+still: for three low-pass rats with such names, 3 million pairs, the exact store is 127 MB with 0.10 and was 169 MB with 0.9.
+SeqZarr 0.9 and earlier cannot open exact stores made with 0.10. Default and lossless stores do not have this limit.
+
 A sample may be merged from several runs, lanes and read groups. Each combination is stored once per sample and each fragment holds
 only its number, or nothing when the sample has a single one.
 

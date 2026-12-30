@@ -1,6 +1,6 @@
 //! Cohort store: many coordinate-sorted BAMs -> one Zarr v3 store, and back.
 use crate::query::Rows;
-use crate::{bam::*, genome::*, texts::*, zarr::*};
+use crate::{bam::*, genome::*, names::*, texts::*, zarr::*};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::{collections::HashMap, path::Path};
@@ -695,6 +695,7 @@ pub struct Cohort {
     sources: std::sync::Arc<std::sync::OnceLock<SourceTable>>,
     /// Rows of the reads with ambiguous bases, one entry per base.
     ambiguous: std::sync::Arc<std::sync::OnceLock<Vec<u64>>>,
+    naming: std::sync::Arc<std::sync::OnceLock<Option<Naming>>>,
     pre: Vec<String>,
     pub win0: Vec<usize>,
     pub samples: Vec<String>,
@@ -809,6 +810,7 @@ impl Cohort {
             sets: strs(&a["tag_sets"]).into_iter().map(|s| s.into_bytes()).collect(),
             sources: Default::default(),
             ambiguous: Default::default(),
+            naming: Default::default(),
             pre: strs(&a["name_prefixes"]),
             samples: strs(&a["samples"]),
             win0,
@@ -1440,7 +1442,13 @@ impl Cohort {
         } else {
             (z.u16s("templates/run_id", t0, t0 + nt), z.read("templates/lane", t0, t0 + nt))
         };
-        let (tile, tx, ty) = if nmz {
+        let naming = self.naming.get_or_init(|| Naming::open(z)).as_ref();
+        let columns = naming.map(|m| m.read(z, t0, t0 + nt));
+        let primers = naming.is_some_and(|m| m.by_genome());
+        if primers {
+            self.warm_genome(a, &sp.pos, &sp.cid)
+        }
+        let (tile, tx, ty) = if nmz && naming.is_none() {
             (
                 z.u16s("templates/tile", t0, t0 + nt),
                 z.u32s("templates/x", t0, t0 + nt),
@@ -1498,12 +1506,27 @@ impl Cohort {
                     } else {
                         format!("{}:{}:{}", self.pre[run as usize], lane, id).into_bytes()
                     }
+                } else if let (Some(m), Some(c)) = (naming, &columns) {
+                    let near = |i: usize| before(&*self.rf, tid, sp.pos[i], &self.cig[sp.cid[i] as usize], fl[i]);
+                    let next = mf[k + i] as usize;
+                    let from =
+                        if primers { both(near(i), fl[i], if next > 0 { near(i + next) } else { 0 }) } else { [0; 2] };
+                    let n = nl[t] as usize;
+                    nbi += n;
+                    let run = (run != u16::MAX).then(|| (&self.pre[run as usize][..], run as usize, lane));
+                    m.name(c, t, sample, run, from, &nb[nbi - n..nbi])
                 } else if run == u16::MAX {
                     let n = nl[t] as usize;
                     nbi += n;
                     nb[nbi - n..nbi].to_vec()
                 } else {
-                    format!("{}:{}:{}:{}:{}", self.pre[run as usize], lane, tile[t], tx[t], ty[t]).into_bytes()
+                    // up to version 0.4 nothing followed the usual fields
+                    let n = nl[t] as usize;
+                    nbi += n;
+                    let mut o =
+                        format!("{}:{}:{}:{}:{}", self.pre[run as usize], lane, tile[t], tx[t], ty[t]).into_bytes();
+                    o.extend(&nb[nbi - n..nbi]);
+                    o
                 }
             })
         }
